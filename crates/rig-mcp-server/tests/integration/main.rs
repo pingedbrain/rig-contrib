@@ -10,6 +10,7 @@ mod mcp;
 #[cfg(feature = "otel")]
 mod otel;
 mod presentation;
+mod templates;
 
 /// Pins a global default (`NoSubscriber`) once per test binary. See
 /// rig-multiagent's `tests/integration/telemetry.rs` for why: without it,

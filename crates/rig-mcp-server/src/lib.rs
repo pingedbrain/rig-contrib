@@ -64,6 +64,7 @@ mod otel;
 mod server;
 mod transport;
 
+pub use catalog::TemplateVars;
 pub use completion::{CompletionRequest, CompletionTarget};
 pub use history::{DEFAULT_HISTORY_TOKENS, DEFAULT_MAX_CONTEXTS};
 pub use server::{
