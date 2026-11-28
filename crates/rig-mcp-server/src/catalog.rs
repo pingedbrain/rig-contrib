@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use percent_encoding::percent_decode_str;
 use rmcp::model::{Prompt, PromptMessage, Resource, ResourceContents, ResourceTemplate};
 
 use crate::completion::BoxError;
@@ -38,8 +39,9 @@ pub(crate) struct StaticPrompt {
 /// The values of a resource template's variables, taken from a read URI.
 ///
 /// A variable is written `{name}` in the template. It matches one or more
-/// characters that are not `/`. Values are taken as written in the URI, without
-/// percent-decoding.
+/// characters of the URI that are not a literal `/`, so an encoded `%2F` stays
+/// inside one segment. The value is percent-decoded. A URI whose value does not
+/// decode to UTF-8 does not match.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TemplateVars(HashMap<String, String>);
 
@@ -94,12 +96,37 @@ pub(crate) fn parse(template: &str) -> Option<Vec<Piece>> {
     Some(pieces)
 }
 
-/// The variables of `pieces` when `uri` matches it, or `None`.
+/// The variables of `pieces` when `uri` matches it, or `None`. Matching runs on
+/// the URI as sent; the values are decoded only once it has matched.
 pub(crate) fn matches(pieces: &[Piece], uri: &str) -> Option<TemplateVars> {
-    let mut vars = HashMap::new();
-    match_from(pieces, uri, &mut vars).then_some(TemplateVars(vars))
+    let mut raw = HashMap::new();
+    if !match_from(pieces, uri, &mut raw) {
+        return None;
+    }
+    let mut vars = HashMap::with_capacity(raw.len());
+    for (name, value) in raw {
+        if !escapes_are_well_formed(&value) {
+            return None;
+        }
+        let decoded = percent_decode_str(&value).decode_utf8().ok()?;
+        vars.insert(name, decoded.into_owned());
+    }
+    Some(TemplateVars(vars))
 }
 
+/// Every `%` is followed by two hex digits. `percent_decode_str` would pass a bad
+/// escape through as written, so it is checked first.
+fn escapes_are_well_formed(value: &str) -> bool {
+    value.split('%').skip(1).all(|part| {
+        part.as_bytes()
+            .get(..2)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+// ponytail: each variable tries every length it could take, so a match is O(n^2)
+// in the URI length in the worst case. Bounded by the request size limit. Upgrade
+// to a single-pass matcher if templates ever get many variables.
 fn match_from(pieces: &[Piece], text: &str, vars: &mut HashMap<String, String>) -> bool {
     let Some((first, rest)) = pieces.split_first() else {
         return text.is_empty();

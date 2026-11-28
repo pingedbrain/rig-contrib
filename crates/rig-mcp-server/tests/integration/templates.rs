@@ -257,3 +257,103 @@ async fn a_template_takes_presentation_like_other_items() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// A server with templates that show decoding, literals around variables, and
+/// two templates that match the same URIs.
+fn shapes_server() -> McpServer {
+    let echo = |label: &'static str| {
+        move |vars: TemplateVars| async move {
+            let value = vars
+                .get("id")
+                .or(vars.get("a"))
+                .or(vars.get("b"))
+                .unwrap_or_default();
+            Ok::<_, std::io::Error>(format!("{label} {value}"))
+        }
+    };
+    McpServer::new("test")
+        .resource_template("memo://{id}", "memo", "d", "text/plain", echo("memo"))
+        .resource_template("doc://{id}/notes", "notes", "d", "text/plain", echo("doc"))
+        .resource_template("item://v1/{id}", "item", "d", "text/plain", echo("item"))
+        .resource_template("pair://{a}", "first", "d", "text/plain", echo("first"))
+        .resource_template("pair://{b}", "second", "d", "text/plain", echo("second"))
+}
+
+/// The text a `resources/read` of `uri` returns, or the JSON-RPC error.
+async fn read_text(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, crate::mcp::Client>,
+    uri: &str,
+) -> anyhow::Result<Result<String, ErrorCode>> {
+    match client
+        .read_resource(ReadResourceRequestParams::new(uri))
+        .await
+    {
+        Ok(read) => {
+            let [ResourceContents::TextResourceContents { text, .. }] = read.contents.as_slice()
+            else {
+                anyhow::bail!("one text content: {:?}", read.contents);
+            };
+            Ok(Ok(text.clone()))
+        }
+        Err(ServiceError::McpError(error)) => Ok(Err(error.code)),
+        Err(other) => anyhow::bail!("a JSON-RPC error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn values_are_percent_decoded_after_matching() -> anyhow::Result<()> {
+    let (client, _) = connect(shapes_server()).await?;
+    ensure!(
+        read_text(&client, "memo://a%20b").await? == Ok("memo a b".to_owned()),
+        "a space"
+    );
+    ensure!(
+        read_text(&client, "memo://x%2Fy").await? == Ok("memo x/y".to_owned()),
+        "an encoded slash matches one segment and decodes to /"
+    );
+    ensure!(
+        read_text(&client, "memo://x%2fy").await? == Ok("memo x/y".to_owned()),
+        "lower-case hex decodes too"
+    );
+    ensure!(
+        read_text(&client, "memo://%zz").await? == Err(ErrorCode::RESOURCE_NOT_FOUND),
+        "invalid encoding is not found"
+    );
+    ensure!(
+        read_text(&client, "memo://%C3").await? == Err(ErrorCode::RESOURCE_NOT_FOUND),
+        "a value that is not UTF-8 after decoding is not found"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_trailing_literal_and_a_leading_literal_both_match() -> anyhow::Result<()> {
+    let (client, _) = connect(shapes_server()).await?;
+    ensure!(
+        read_text(&client, "doc://7/notes").await? == Ok("doc 7".to_owned()),
+        "a trailing literal"
+    );
+    ensure!(
+        read_text(&client, "doc://7/other").await? == Err(ErrorCode::RESOURCE_NOT_FOUND),
+        "the wrong trailing literal is not found"
+    );
+    ensure!(
+        read_text(&client, "item://v1/9").await? == Ok("item 9".to_owned()),
+        "a leading literal"
+    );
+    ensure!(
+        read_text(&client, "item://v2/9").await? == Err(ErrorCode::RESOURCE_NOT_FOUND),
+        "the wrong leading literal is not found"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_templates_resolve_in_registration_order() -> anyhow::Result<()> {
+    let (client, _) = connect(shapes_server()).await?;
+    ensure!(
+        read_text(&client, "pair://x").await? == Ok("first x".to_owned()),
+        "the first registered template is read"
+    );
+    Ok(())
+}

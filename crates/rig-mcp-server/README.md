@@ -107,9 +107,10 @@ templates are opt-in, see below. Argument completion is opt-in, see below.
 `resource_template(uri_template, name, description, mime_type, read)` offers a
 template, listed by `resources/templates/list`. Any URI that matches it is read with
 `read`, which gets the variables the URI matched and returns the text. Variables are
-written `{name}`: each matches one path segment (no `/`). Only simple variables are
-supported, not the RFC 6570 operators such as `{+path}`. Values are taken as written
-in the URI, without percent-decoding.
+written `{name}`: each matches one path segment (no literal `/`), and its value is
+percent-decoded (`%2F` reads as `/` inside the value). Only simple variables are
+supported, not the RFC 6570 operators such as `{+path}`. A URI whose value is not
+valid UTF-8 after decoding is not found.
 
 ```rust
 use rig_mcp_server::{McpServer, TemplateVars};
@@ -126,7 +127,8 @@ let server = McpServer::new("notes").resource_template(
 );
 ```
 
-A static resource with the same URI wins over a template. A malformed template, or
+A static resource with the same URI wins over a template. When two templates match a
+URI, the one registered first is read. A malformed template, or
 two with the same text, is refused when the server is served (`BuildError`). An error
 from `read` reaches the client as a fixed internal error. With a completer, the
 template's text is a `ref/resource` target and the argument is one of its variables.

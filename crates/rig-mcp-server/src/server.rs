@@ -477,9 +477,12 @@ impl McpServer {
     /// listed to the client.
     ///
     /// `uri_template` is an RFC 6570 template with simple `{name}` variables only:
-    /// each name is letters, digits or `_`, used once, and matches one path segment
-    /// (no `/`). For example `memo://{id}`. A malformed template, or a second one
-    /// with the same text, makes serving fail with
+    /// each name is letters, digits or `_`, used once. A variable matches one path
+    /// segment (no literal `/`) and its value is percent-decoded, so `%2F` reads
+    /// as `/` inside the value. A URI whose value is not valid UTF-8 after decoding
+    /// is not found. For example `memo://{id}`. When two templates match a URI, the
+    /// one registered first is read. A malformed template, or a second one with the
+    /// same text, makes serving fail with
     /// [`BuildError::InvalidResourceTemplate`] or
     /// [`BuildError::DuplicateResourceTemplate`]. A static resource with the same
     /// URI wins over a template.
