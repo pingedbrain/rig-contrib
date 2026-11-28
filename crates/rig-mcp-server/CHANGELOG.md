@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.6 (2026-11-28)
 
 - `McpServer::resource_template(uri_template, name, description, mime_type, read)` and `resource_template_presented`, opt-in: RFC 6570 `{name}` templates, listed by `resources/templates/list` and read for matching URIs with percent-decoded variables. Malformed or repeated templates are refused at build; completion takes a template's text as the target.
 - `McpServer::completer(f)`, opt-in: an async function that answers `completion/complete` for prompt arguments and resources. It advertises the `completions` capability only when set, caps values at 100, and refuses unknown prompts, arguments and resources with invalid params. New types `CompletionRequest` and `CompletionTarget`.
