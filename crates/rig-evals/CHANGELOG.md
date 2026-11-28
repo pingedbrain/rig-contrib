@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Markdown: the "Threshold" column is "Min pass rate". It shows the experiment's lowest pass rate that passes, not an evaluator's score cutoff (an `LlmJudge` threshold is not in the report). JSON field names are unchanged.
 - Repetitions: each evaluator's summary has `pass_at_k` (pass@k, Chen et al. 2021) and `pass_hat_k` (pass^k, tau-bench), with k the repetitions; `Report::pass_at_k(name, k)` and `Report::pass_hat_k(name, k)` take any k. Both are in the JSON and, with repetitions above 1, the Markdown table. Reports saved before this load with them unset (`null`). JUnit is unchanged.
 
 ## 0.47.5 (2026-11-28)

@@ -4,6 +4,7 @@ Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
 ## Unreleased
 
+- Example `serve`: `RIG_MODEL=opencode-go/<model>` (key in `OPENCODE_GO_API_KEY`) or `RIG_MODEL=<id>` (OpenRouter) picks a live model, as in the other examples; `OPENROUTER_MODEL` still works when `RIG_MODEL` is unset. Unset, it stays scripted.
 - `/ws`: a WebSocket endpoint on the contract's path, beside `/invocations` and `/ping`. Each JSON text message takes the `/invocations` body; replies are frames with the same events, plus `session_id` and `message_type`. Text deltas are gathered per 10 ms, and frames stay under AgentCore's 64 KB limit; one run is in flight per connection.
 - A `/ws` run stops when its client disconnects, and its turn is not saved. `/invocations` is unchanged.
 
