@@ -23,8 +23,9 @@ use a2a::{
     TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::{DefaultRequestHandler, RequestHandler, ServiceParams};
-use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -35,6 +36,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 
 use crate::client::read_capped;
+use crate::server::{EXTENSIONS_HEADER, V03_EXTENSIONS_HEADER, activated_extensions};
 use serde_json::{Value, json};
 
 /// Where the v0.3 surface is mounted under the server's base URL.
@@ -46,9 +48,40 @@ const METHOD_NOT_FOUND: i32 = -32601;
 // ---------------------------------------------------------------- serving --
 
 /// The v0.3 JSON-RPC endpoint, at `/` relative to where it is nested. The
-/// v0.3 card is routed by the server, outside the auth guard.
-pub(crate) fn router(handler: Arc<DefaultRequestHandler>) -> Router {
-    Router::new().route("/", post(rpc)).with_state(handler)
+/// v0.3 card is routed by the server, outside the auth guard. `declared` is
+/// the URIs of the extensions the card declares.
+pub(crate) fn router(handler: Arc<DefaultRequestHandler>, declared: Arc<[String]>) -> Router {
+    Router::new()
+        .route("/", post(rpc))
+        .with_state(handler)
+        .layer(middleware::from_fn_with_state(declared, extensions))
+}
+
+/// Reads activation from the v0.3 `X-A2A-Extensions` header and echoes the
+/// activated declared extensions in that header. The shared handler checks
+/// activation only in the v1.0 header, so the v0.3 values are copied into it.
+async fn extensions(
+    State(declared): State<Arc<[String]>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let activated = activated_extensions(request.headers(), &V03_EXTENSIONS_HEADER, &declared);
+    let copies: Vec<HeaderValue> = request
+        .headers()
+        .get_all(V03_EXTENSIONS_HEADER)
+        .iter()
+        .cloned()
+        .collect();
+    for value in copies {
+        request.headers_mut().append(EXTENSIONS_HEADER, value);
+    }
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&activated.join(", "))
+        && !activated.is_empty()
+    {
+        response.headers_mut().insert(V03_EXTENSIONS_HEADER, value);
+    }
+    response
 }
 
 /// The v0.3 agent card for a v1.0 one, served at `url`.
@@ -66,7 +99,7 @@ pub(crate) fn card(card: &AgentCard, url: &str, bearer: bool) -> Value {
             })
         })
         .collect();
-    let v03 = json!({
+    let mut v03 = json!({
         "name": card.name,
         "description": card.description,
         "url": url,
@@ -81,6 +114,20 @@ pub(crate) fn card(card: &AgentCard, url: &str, bearer: bool) -> Value {
         "defaultOutputModes": card.default_output_modes,
         "skills": skills,
     });
+    // The v0.3 card lists extensions in the same shape as v1.0 (uri, description,
+    // required, params), under `capabilities`.
+    let extensions = card
+        .capabilities
+        .extensions
+        .as_deref()
+        .filter(|extensions| !extensions.is_empty())
+        .and_then(|extensions| serde_json::to_value(extensions).ok());
+    if let (Some(capabilities), Some(extensions)) = (
+        v03.get_mut("capabilities").and_then(Value::as_object_mut),
+        extensions,
+    ) {
+        capabilities.insert("extensions".to_owned(), extensions);
+    }
     with_present(
         v03,
         [
