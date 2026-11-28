@@ -691,6 +691,8 @@ fn events(app: AgentCoreApp, run: Run) -> mpsc::UnboundedReceiver<serde_json::Va
         async move {
             let _slot = slot;
             let _busy = busy;
+            let watch = sender.clone();
+            let turn = async move {
             let inner = &app.inner;
             let deadline = deadline_of(inner.max_run);
             let history = match within(deadline, history_of(inner, &session)).await {
@@ -744,6 +746,13 @@ fn events(app: AgentCoreApp, run: Run) -> mpsc::UnboundedReceiver<serde_json::Va
                 }
             }
             let _ = sender.send(json!({"error": "the agent run ended without an answer"}));
+            };
+            // The receiver is gone when the client is: the run stops here, so
+            // an abandoned turn is not saved and the agent is not called again.
+            tokio::select! {
+                () = watch.closed() => {}
+                () = turn => {}
+            }
         }
         .instrument(span),
     );
@@ -771,12 +780,16 @@ async fn socket(
     let named = session_header(&headers);
     upgrade
         .max_message_size(limit)
+        .max_frame_size(limit)
         .on_upgrade(move |socket| converse(app, headers, named, socket))
 }
 
-/// One connection. Messages are read in order and a run ends before the next
-/// message is read, so a connection has at most one run in flight. A message
-/// that cannot be used gets an error frame, and the connection stays open.
+/// One connection. A run's frames go out as they come, while the socket is
+/// still read, so pings are answered and a close is seen during a run. A
+/// message that arrives during a run gets a busy error frame: a connection has
+/// at most one run in flight. A message that cannot be used gets an error
+/// frame, and the connection stays open. When the connection ends, its run is
+/// cancelled.
 async fn converse(
     app: AgentCoreApp,
     headers: HeaderMap,
@@ -786,53 +799,91 @@ async fn converse(
     let limit = app.inner.max_request_bytes;
     // The session for messages that name none, when the upgrade named none.
     let fallback = local_id();
-    while let Some(incoming) = socket.recv().await {
-        let text = match incoming {
-            Ok(WsMessage::Text(text)) => text,
-            Ok(WsMessage::Close(_)) => break,
-            // Ping and pong are answered by the socket itself.
-            Ok(WsMessage::Ping(_) | WsMessage::Pong(_)) => continue,
-            Ok(WsMessage::Binary(_)) => {
-                let frame = error_frame(BINARY);
-                if !send(&mut socket, frame).await {
-                    break;
+    let mut running: Option<Running> = None;
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let text = match incoming {
+                    Some(Ok(WsMessage::Text(text))) => text,
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    // Ping and pong are answered by the socket itself.
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+                    Some(Ok(WsMessage::Binary(_))) => {
+                        if !send(&mut socket, error_frame(BINARY)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Over the message limit, or a broken frame: say why, then close.
+                    Some(Err(_)) => {
+                        let frame = error_frame(&format!(
+                            "the message could not be read; a message is limited to {limit} bytes"
+                        ));
+                        let _ = send(&mut socket, frame).await;
+                        break;
+                    }
+                };
+                if running.is_some() {
+                    if !send(&mut socket, error_frame(BUSY)).await {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Over the message limit, or a broken frame: say why, then close.
-            Err(_) => {
-                let frame = error_frame(&format!(
-                    "the message could not be read; a message is limited to {limit} bytes"
-                ));
-                let _ = send(&mut socket, frame).await;
-                break;
-            }
-        };
-        let request = match serde_json::from_str::<WsRequest>(text.as_str()) {
-            Ok(request) => request,
-            Err(_) => {
-                if !send(&mut socket, error_frame(BAD_MESSAGE)).await {
-                    break;
+                let request = match serde_json::from_str::<WsRequest>(text.as_str()) {
+                    Ok(request) => request,
+                    Err(_) => {
+                        if !send(&mut socket, error_frame(BAD_MESSAGE)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let session = named
+                    .clone()
+                    .or_else(|| request.session_id.filter(|id| !id.is_empty()))
+                    .unwrap_or_else(|| fallback.clone());
+                match start_run(&app, &headers, session.clone(), request.prompt) {
+                    Some(run) => {
+                        running = Some(Running {
+                            session,
+                            events: events(app.clone(), run),
+                        });
+                    }
+                    None => {
+                        if !send(&mut socket, error_frame(BUSY)).await {
+                            break;
+                        }
+                    }
                 }
-                continue;
             }
-        };
-        let session = named
-            .clone()
-            .or_else(|| request.session_id.filter(|id| !id.is_empty()))
-            .unwrap_or_else(|| fallback.clone());
-        let Some(run) = start_run(&app, &headers, session.clone(), request.prompt) else {
-            if !send(&mut socket, error_frame(BUSY)).await {
-                break;
-            }
-            continue;
-        };
-        let mut events = events(app.clone(), run);
-        while let Some(event) = events.recv().await {
-            if !send(&mut socket, frame(&event, &session)).await {
-                return;
-            }
+            next = next_event(&mut running), if running.is_some() => match next {
+                Some(frame) => {
+                    if !send(&mut socket, frame).await {
+                        break;
+                    }
+                }
+                None => running = None,
+            },
         }
+    }
+}
+
+/// The run in flight on a connection.
+struct Running {
+    session: String,
+    events: mpsc::UnboundedReceiver<serde_json::Value>,
+}
+
+/// The next frame of the run in flight, or `None` when that run has ended.
+/// Waits forever when no run is in flight; the caller's condition rules that out.
+async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> {
+    match running {
+        Some(running) => running
+            .events
+            .recv()
+            .await
+            .map(|event| frame(&event, &running.session)),
+        None => std::future::pending().await,
     }
 }
 

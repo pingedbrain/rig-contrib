@@ -2,13 +2,18 @@
 //! on scripted models, over a real WebSocket.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode};
 use futures::{SinkExt, StreamExt};
 use rig_agent::AgentBuilder;
 use rig_agentcore::{AgentCoreApp, SESSION_HEADER};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -53,6 +58,60 @@ async fn frames_until_end(socket: &mut Client) -> Vec<Value> {
         }
     }
     frames
+}
+
+const WAIT: Duration = Duration::from_secs(5);
+
+/// A tool that never returns. It tells the test when it starts, and when its
+/// future is dropped, which is when its run is cancelled.
+struct Parked {
+    started: Arc<Notify>,
+    dropped: Arc<Notify>,
+}
+
+/// Notifies on drop, so a dropped tool future is visible to the test.
+struct OnDrop(Arc<Notify>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl Tool for Parked {
+    const NAME: &'static str = "park";
+    type Args = Value;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Waits forever".into()
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    async fn call(&self, _: &mut ToolContext, _: Self::Args) -> Result<String, Self::Error> {
+        let _dropped = OnDrop(Arc::clone(&self.dropped));
+        self.started.notify_one();
+        std::future::pending::<()>().await;
+        Ok("never".into())
+    }
+}
+
+/// A model that calls `park` on the first message and answers `fresh` after.
+fn parking_model() -> MockCompletionModel {
+    MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("call-1", "park", json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("fresh"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ])
 }
 
 fn sent(model: &MockCompletionModel, request: usize) -> String {
@@ -175,4 +234,109 @@ async fn an_oversized_message_is_refused_before_the_agent_runs() {
         "{frames:?}"
     );
     assert!(model.requests().is_empty(), "the agent was not called");
+}
+
+#[tokio::test]
+async fn a_frame_far_over_the_limit_is_refused_before_the_agent_runs() {
+    let model = MockCompletionModel::text("never");
+    let app = AgentCoreApp::new(AgentBuilder::new(model.clone()).build()).max_request_bytes(1024);
+    let address = serve(app).await;
+    let mut socket = connect(address, None).await;
+
+    // The server may close while this write is still going out; that is the refusal.
+    let _ = socket
+        .send(Message::Text(
+            json!({"prompt": "x".repeat(4 * 1024 * 1024)})
+                .to_string()
+                .into(),
+        ))
+        .await;
+    let mut frames = Vec::new();
+    while let Some(Ok(Message::Text(text))) = socket.next().await {
+        frames.push(text.to_string());
+    }
+
+    assert!(
+        frames.iter().all(|text| !text.contains("\"response\"")),
+        "{frames:?}"
+    );
+    assert!(model.requests().is_empty(), "the agent was not called");
+}
+
+#[tokio::test]
+async fn a_run_stops_when_the_client_goes_away() {
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(Notify::new());
+    let model = parking_model();
+    let agent = AgentBuilder::new(model.clone())
+        .tool(Parked {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        })
+        .build();
+    let address = serve(AgentCoreApp::new(agent)).await;
+
+    let mut socket = connect(address, Some("s")).await;
+    send(&mut socket, json!({"prompt": "abandoned"}).to_string()).await;
+    timeout(WAIT, started.notified())
+        .await
+        .expect("the run started");
+    drop(socket);
+    timeout(WAIT, dropped.notified())
+        .await
+        .expect("the run was cancelled with its client");
+
+    // The abandoned turn was never saved: the session starts from the new prompt.
+    let mut socket = connect(address, Some("s")).await;
+    send(&mut socket, json!({"prompt": "after"}).to_string()).await;
+    let frames = frames_until_end(&mut socket).await;
+    assert_eq!(
+        frames.last().and_then(|frame| frame.get("response")),
+        Some(&json!("fresh"))
+    );
+    assert!(sent(&model, 1).contains("after"));
+    assert!(
+        !sent(&model, 1).contains("abandoned"),
+        "the abandoned turn was kept"
+    );
+}
+
+#[tokio::test]
+async fn during_a_run_pings_are_answered_and_another_message_is_busy() {
+    let started = Arc::new(Notify::new());
+    let agent = AgentBuilder::new(parking_model())
+        .tool(Parked {
+            started: Arc::clone(&started),
+            dropped: Arc::new(Notify::new()),
+        })
+        .build();
+    let address = serve(AgentCoreApp::new(agent)).await;
+    let mut socket = connect(address, None).await;
+
+    send(&mut socket, json!({"prompt": "first"}).to_string()).await;
+    timeout(WAIT, started.notified())
+        .await
+        .expect("the run started");
+
+    socket.send(Message::Ping(vec![7].into())).await.unwrap();
+    let reply = timeout(WAIT, socket.next()).await.expect("a pong");
+    assert!(
+        matches!(&reply, Some(Ok(Message::Pong(payload))) if payload.as_ref() == [7u8].as_slice()),
+        "{reply:?}"
+    );
+
+    send(&mut socket, json!({"prompt": "second"}).to_string()).await;
+    let busy = frames_until_end(&mut socket).await;
+    assert_eq!(busy.len(), 1, "{busy:?}");
+    assert_eq!(
+        busy.first().and_then(|frame| frame.get("message_type")),
+        Some(&json!("error"))
+    );
+    assert!(
+        busy.first()
+            .and_then(|frame| frame.get("error"))
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("busy")),
+        "{busy:?}"
+    );
 }

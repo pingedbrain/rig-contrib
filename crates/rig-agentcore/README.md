@@ -127,39 +127,25 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
 
 ## WebSocket (/ws)
 
-AgentCore's HTTP protocol contract also defines a WebSocket endpoint, `/ws`, on the same
-port. `AgentCoreApp` serves it next to `/invocations`; no setting turns it on.
+`/ws` is the contract's WebSocket endpoint, served on the same port beside `/invocations`
+and `/ping`. It needs no setting.
 
-- The client upgrades `GET /ws`, sending the session header
-  (`X-Amzn-Bedrock-AgentCore-Runtime-Session-Id`) when it has one.
-- Each text message is a JSON object with a `prompt`, as the `/invocations` body is. A
-  `session_id` field names the session when the upgrade named none.
-- The replies are frames with the events `/invocations` streams: `{"text", "session_id",
-  "message_type": "agent_text"}` as the model writes, then `{"response", "session_id",
-  "message_type": "agent_response"}`. A message that cannot be used gets
-  `{"error", "status": "error", "message_type": "error"}`; the connection stays open.
-- A connection runs one message at a time: the next message is read after the run ends.
-  A run refused by `max_concurrent_tasks` gets an error frame.
-- A message over `max_request_bytes` is refused with an error frame, then the connection
-  closes. Binary messages and plain text that is not a JSON object get an error frame.
-- Session history, `record_content`, `max_run_duration` and the trace span apply to each
-  message, as they do to `/invocations`.
-
-```rust
-use rig_agent::Agent;
-use rig_agentcore::AgentCoreApp;
-
-async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
-    // `/ws` is served by the same router as `/invocations` and `/ping`.
-    AgentCoreApp::new(agent).serve().await?;
-    Ok(())
-}
-```
-
-The AWS page for this contract does not give close codes, ping and pong handling, or a size
-limit for `/ws` messages. The socket's defaults apply: pings are answered by the socket, and
-a close frame ends the connection. Plain text prompts are not accepted, so an invalid message
-gets an error frame instead of being read as a prompt.
+- Upgrade `GET /ws`. The session header (`X-Amzn-Bedrock-AgentCore-Runtime-Session-Id`)
+  names the session. Without it, a message's `session_id` does, or the connection gets its own.
+- Only JSON text messages are accepted: an object with a `prompt`, as the `/invocations` body
+  is. The contract also lists plain text and binary "based on application requirement"; this
+  crate does not read them, and such a message gets an error frame.
+- Replies are frames: `{"text", "session_id", "message_type": "agent_text"}` as the model
+  writes, then `{"response", "session_id", "message_type": "agent_response"}`. Errors are
+  `{"error", "status": "error", "message_type": "error"}`.
+- A connection has one run in flight. A message sent during a run gets a busy error frame.
+  Pings are answered during a run.
+- A message over `max_request_bytes` gets an error frame, and the connection closes.
+- A client that disconnects cancels its run, and the turn is not saved.
+- Open sockets are not capped and have no idle timeout. Bound the runs with
+  `max_concurrent_tasks` and `max_run_duration`.
+- The AWS page gives no close codes, ping/pong rules or size limit for `/ws`, so the WebSocket
+  defaults apply.
 
 ## Verified on AWS
 
