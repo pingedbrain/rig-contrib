@@ -307,9 +307,17 @@ An authenticated extended agent card is opt-in. Set it with `A2aServer::extended
 and a `bearer_token`:
 
 ```rust
-let mut extended = server.card().clone();
-extended.description = "Internal notes included.".to_owned();
-let server = server.bearer_token(token).extended_card(extended);
+use rig_a2a::A2aServer;
+use rig_agent::Agent;
+
+/// Serve an agent whose extended card adds internal notes for callers with the token.
+fn serve_with_extended_card(agent: Agent, token: &str) -> A2aServer {
+    // Set the token first, so the copied card carries its security scheme.
+    let server = A2aServer::new(agent, "https://agent.example.com").bearer_token(token);
+    let mut extended = server.card().clone();
+    extended.description = "Internal notes included.".to_owned();
+    server.extended_card(extended)
+}
 ```
 
 With the token, a client gets the card from `GetExtendedAgentCard` on the JSON-RPC

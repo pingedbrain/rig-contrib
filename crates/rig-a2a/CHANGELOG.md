@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added `A2aServer::extended_card(card)`, the authenticated extended agent card. It is served only to callers with the bearer token, over `GetExtendedAgentCard` and `/extendedAgentCard`, and the public card then advertises `capabilities.extendedAgentCard`. Without a `bearer_token` it stays off, with an error logged. Unset, nothing changes.
+- Added `A2aServer::extended_card(card)`, the authenticated extended agent card. It is served only to callers with the bearer token, over `GetExtendedAgentCard` and `/rest/extendedAgentCard`, and the public card then advertises `capabilities.extendedAgentCard`. Without a `bearer_token` it stays off, with an error logged. Unset, nothing changes.
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
