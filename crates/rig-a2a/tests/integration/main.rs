@@ -2,6 +2,7 @@
 
 mod client;
 mod compat_auth;
+mod extended_card;
 mod history;
 mod host;
 mod limits;
