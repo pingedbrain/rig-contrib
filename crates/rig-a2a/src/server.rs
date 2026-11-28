@@ -47,6 +47,7 @@ pub struct A2aServer<S = InMemoryTaskStore> {
     store: S,
     url: String,
     bearer: Option<String>,
+    extended_card: Option<AgentCard>,
     allowed_hosts: Option<Vec<String>>,
     max_request_bytes: usize,
     push: PushSettings,
@@ -71,6 +72,7 @@ impl A2aServer {
             store: InMemoryTaskStore::new(),
             url,
             bearer: None,
+            extended_card: None,
             allowed_hosts: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             push: PushSettings::new(),
@@ -226,6 +228,27 @@ impl<S: TaskStore> A2aServer<S> {
         self
     }
 
+    /// Serve `card` as the authenticated extended agent card. Callers get it
+    /// with the bearer token, from `GetExtendedAgentCard` on the JSON-RPC
+    /// binding and from `/extendedAgentCard` on the HTTP+JSON binding. Without
+    /// the token they get HTTP 401, as for any other call. Off by default.
+    ///
+    /// The card is served as given, to every caller with the token. Put
+    /// only what that caller may see here. The public card stays as it is.
+    ///
+    /// Needs [`bearer_token`](Self::bearer_token), since the token is the only
+    /// check on who gets the card. Without one, the server logs an error when
+    /// it is built and keeps the extended card off: the public card omits
+    /// `capabilities.extendedAgentCard`, and the methods refuse the call. The
+    /// card is never served unauthenticated.
+    ///
+    /// The v0.3 surface has no extended card.
+    #[must_use]
+    pub fn extended_card(mut self, card: AgentCard) -> Self {
+        self.extended_card = Some(card);
+        self
+    }
+
     /// Accept push notification configs, so a client can ask the server to
     /// POST task updates to a webhook. Off by default.
     ///
@@ -339,6 +362,7 @@ impl<S: TaskStore> A2aServer<S> {
             store,
             url: self.url,
             bearer: self.bearer,
+            extended_card: self.extended_card,
             allowed_hosts: self.allowed_hosts,
             max_request_bytes: self.max_request_bytes,
             push: self.push,
@@ -361,6 +385,15 @@ impl<S: TaskStore> A2aServer<S> {
             );
         }
         card.capabilities.push_notifications = Some(push_on);
+        // The extended card needs a bearer token too; without one it stays off.
+        let configured = self.extended_card.is_some();
+        let extended = self.extended_card.filter(|_| self.bearer.is_some());
+        if configured && extended.is_none() {
+            tracing::error!(
+                "an extended agent card needs a bearer_token on the A2aServer; the extended card stays off"
+            );
+        }
+        card.capabilities.extended_agent_card = extended.as_ref().map(|_| true);
         // The handler and the push wrapper read one task store: the wrapper
         // needs it to tell live tasks from purged ones.
         let tasks: Arc<dyn TaskStore> = Arc::new(self.store);
@@ -368,6 +401,9 @@ impl<S: TaskStore> A2aServer<S> {
             DefaultRequestHandler::new(self.executor, SharedTasks(Arc::clone(&tasks)))
                 .with_capabilities(card.capabilities.clone())
                 .with_default_input_modes(card.default_input_modes.clone());
+        if let Some(extended) = extended {
+            handler = handler.with_extended_agent_card(extended);
+        }
         if push_on {
             handler = handler.with_push_notifications(
                 self.push.checked_store(Arc::clone(&tasks)),

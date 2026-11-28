@@ -300,9 +300,33 @@ default, as in Rig. Set it on the agent you serve with
 
 ## Not supported
 
-The authenticated extended agent card, OAuth/OIDC
-schemes (bearer only; add your own Axum middleware for more), the gRPC binding, and
-files produced by tools (only the model's own images become file parts).
+OAuth/OIDC schemes (bearer only; add your own Axum middleware for more), the gRPC
+binding, and files produced by tools (only the model's own images become file parts).
+
+## Extended agent card
+
+An authenticated extended agent card is opt-in. Set it with `A2aServer::extended_card`
+and a `bearer_token`:
+
+```rust
+use rig_a2a::A2aServer;
+use rig_agent::Agent;
+
+/// Serve an agent whose extended card adds internal notes for callers with the token.
+fn serve_with_extended_card(agent: Agent, token: &str) -> A2aServer {
+    // Set the token first, so the copied card carries its security scheme.
+    let server = A2aServer::new(agent, "https://agent.example.com").bearer_token(token);
+    let mut extended = server.card().clone();
+    extended.description = "Internal notes included.".to_owned();
+    server.extended_card(extended)
+}
+```
+
+With the token, a client gets the card from `GetExtendedAgentCard` on the JSON-RPC
+binding or from `GET {url}/rest/extendedAgentCard`. Without it the call gets HTTP 401.
+The public card then says `capabilities.extendedAgentCard: true`. Without a bearer
+token the extended card stays off and an error is logged. It is never served to
+callers without the token. The v0.3 surface has no extended card.
 
 ## Examples
 
