@@ -77,14 +77,16 @@ enum Link {
         http: reqwest::Client,
         url: String,
         bearer: Option<String>,
+        extensions: Vec<String>,
     },
 }
 
-/// Options for [`RemoteAgent`]: a bearer token and a timeout.
+/// Options for [`RemoteAgent`]: a bearer token, extensions to activate, and a timeout.
 #[derive(Debug, Clone)]
 pub struct RemoteAgentBuilder {
     base_url: String,
     bearer: Option<String>,
+    extensions: Vec<String>,
     timeout: Duration,
 }
 
@@ -150,6 +152,7 @@ impl RemoteAgent {
         RemoteAgentBuilder {
             base_url: base_url.into(),
             bearer: None,
+            extensions: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -194,9 +197,12 @@ impl RemoteAgent {
                     SendMessageResponse::Task(task) => StreamResponse::Task(task),
                     SendMessageResponse::Message(message) => StreamResponse::Message(message),
                 },
-                Link::V03 { http, url, bearer } => {
-                    v03::send(http, url, bearer.as_deref(), &message).await?
-                }
+                Link::V03 {
+                    http,
+                    url,
+                    bearer,
+                    extensions,
+                } => v03::send(http, url, bearer.as_deref(), extensions, &message).await?,
             })
         };
         let answer = tracing::Instrument::instrument(answer, self.call_span());
@@ -235,9 +241,12 @@ impl RemoteAgent {
                     .await?
                     .map(|event| event.map_err(RemoteError::from))
                     .boxed(),
-                Link::V03 { http, url, bearer } => {
-                    v03::stream(http, url, bearer.as_deref(), &message).await?
-                }
+                Link::V03 {
+                    http,
+                    url,
+                    bearer,
+                    extensions,
+                } => v03::stream(http, url, bearer.as_deref(), extensions, &message).await?,
             })
         };
         let timeout = self.timeout;
@@ -310,6 +319,18 @@ impl RemoteAgentBuilder {
         self
     }
 
+    /// Activate the extension `uri` on every call. Repeat it for more.
+    ///
+    /// A v1.0 agent gets the `A2A-Extensions` header and a v0.3 agent the
+    /// `X-A2A-Extensions` header, as the protocol version it declares
+    /// requires. An agent that marks the extension `required` refuses calls
+    /// without it. The card is fetched without it.
+    #[must_use]
+    pub fn extension(mut self, uri: impl Into<String>) -> Self {
+        self.extensions.push(uri.into());
+        self
+    }
+
     /// How long the agent may stay silent; see [`DEFAULT_TIMEOUT`].
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -346,6 +367,14 @@ impl RemoteAgentBuilder {
             if let Some(token) = &self.bearer {
                 factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token)));
             }
+            if !self.extensions.is_empty() {
+                // One header value, comma-separated, on every call.
+                let uris = self.extensions.join(", ");
+                factory = factory.with_interceptor(Arc::new(AuthInterceptor::custom(
+                    a2a::SVC_PARAM_EXTENSIONS,
+                    uris,
+                )));
+            }
             #[cfg(feature = "otel")]
             {
                 factory = factory.with_interceptor(Arc::new(crate::otel::TraceContext));
@@ -369,6 +398,7 @@ impl RemoteAgentBuilder {
                 http,
                 url,
                 bearer: self.bearer,
+                extensions: self.extensions,
             },
             timeout: self.timeout,
         })

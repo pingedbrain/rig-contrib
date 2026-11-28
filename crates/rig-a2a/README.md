@@ -354,7 +354,30 @@ A client activates an extension with the `A2A-Extensions` header, comma-separate
 repeated. The server echoes the activated extensions it declares in the response's
 `A2A-Extensions` header. An extension marked `required: true` is enforced by the SDK:
 a request that does not activate it gets `ExtensionSupportRequiredError`. The agent run
-does not see which extensions a request activated.
+does not see which extensions a request activated. A call refused by the bearer guard (401)
+or the host check (403) carries no echo.
+
+The extended agent card is not exempt. `GetExtendedAgentCard` (JSON-RPC and
+`/rest/extendedAgentCard`) goes through the same SDK check, so a caller must activate every
+`required` extension to read it, even with the bearer token. The SDK applies the check to
+each method in its handler, and the card route cannot be told apart from the other methods
+without reading the JSON-RPC body. Declare `required` only if the extended card may wait
+for that activation.
+
+A Rig client activates extensions with `RemoteAgentBuilder::extension`, repeated for each
+URI. It sends the v1.0 `A2A-Extensions` header or the v0.3 `X-A2A-Extensions` header,
+whichever the agent's card declares:
+
+```rust
+use rig_a2a::RemoteAgent;
+
+async fn connect_to_strict_agent(url: &str) -> Result<RemoteAgent, rig_a2a::RemoteError> {
+    RemoteAgent::builder(url)
+        .extension("https://example.com/ext/required/v1")
+        .connect()
+        .await
+}
+```
 
 The v0.3 surface follows the v0.3 spec. Its card lists the declared extensions under
 `capabilities.extensions`. A v0.3 client activates an extension with the

@@ -481,10 +481,11 @@ pub(crate) async fn send(
     http: &reqwest::Client,
     url: &str,
     bearer: Option<&str>,
+    extensions: &[String],
     message: &Message,
 ) -> Result<StreamResponse, crate::RemoteError> {
     let params = json!({"message": message_json(message), "configuration": {"blocking": true}});
-    let response = call(http, url, bearer, "message/send", params).await?;
+    let response = call(http, url, bearer, extensions, "message/send", params).await?;
     let Some(body) = read_capped(response, MAX_REPLY_BYTES).await? else {
         return Err(A2AError::new(
             INVALID_PARAMS,
@@ -503,10 +504,33 @@ pub(crate) async fn stream(
     http: &reqwest::Client,
     url: &str,
     bearer: Option<&str>,
+    extensions: &[String],
     message: &Message,
 ) -> Result<BoxStream<'static, Result<StreamResponse, crate::RemoteError>>, crate::RemoteError> {
     let params = json!({"message": message_json(message)});
-    let response = call(http, url, bearer, "message/stream", params).await?;
+    let response = call(http, url, bearer, extensions, "message/stream", params).await?;
+    let events = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !events {
+        // A refusal, such as a missing required extension, comes back as one
+        // JSON-RPC error, not as events. Surface it rather than an empty stream.
+        let Some(body) = read_capped(response, MAX_REPLY_BYTES).await? else {
+            return Err(A2AError::new(
+                INVALID_PARAMS,
+                format!("reply longer than {MAX_REPLY_BYTES} bytes"),
+            )
+            .into());
+        };
+        let frame: Value = serde_json::from_slice(&body)
+            .map_err(|e| A2AError::new(INVALID_PARAMS, format!("bad reply: {e}")))?;
+        let event = response_from_frame(&frame)?;
+        return Ok(
+            futures::stream::once(std::future::ready(Ok::<_, crate::RemoteError>(event))).boxed(),
+        );
+    }
     Ok(async_stream::try_stream! {
         let mut bytes = response.bytes_stream();
         let mut framer = SseFramer::default();
@@ -577,6 +601,7 @@ async fn call(
     http: &reqwest::Client,
     url: &str,
     bearer: Option<&str>,
+    extensions: &[String],
     method: &str,
     params: Value,
 ) -> Result<reqwest::Response, crate::RemoteError> {
@@ -584,6 +609,9 @@ async fn call(
     let mut request = http.post(url).json(&body);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
+    }
+    if !extensions.is_empty() {
+        request = request.header(V03_EXTENSIONS_HEADER, extensions.join(", "));
     }
     #[cfg(feature = "otel")]
     {

@@ -4,7 +4,7 @@
 use anyhow::ensure;
 use rig_a2a::AgentExtension;
 use rig_a2a::a2a::{Message, Part, Role, SendMessageRequest};
-use rig_a2a::{A2aServer, V03_PATH};
+use rig_a2a::{A2aServer, RemoteAgent, V03_PATH};
 use rig_agent::{Agent, AgentBuilder};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
@@ -31,9 +31,21 @@ fn extension(uri: &str, required: Option<bool>) -> AgentExtension {
 
 /// Bind first, then declare each extension on a server at the bound URL.
 async fn serve(extensions: Vec<AgentExtension>) -> anyhow::Result<String> {
+    serve_agent(agent(), extensions, None).await
+}
+
+/// Serves `agent` with `extensions` declared, and a bearer token when given.
+async fn serve_agent(
+    agent: Agent,
+    extensions: Vec<AgentExtension>,
+    token: Option<&str>,
+) -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
-    let mut server = A2aServer::new(agent(), &url);
+    let mut server = A2aServer::new(agent, &url);
+    if let Some(token) = token {
+        server = server.bearer_token(token);
+    }
     for extension in extensions {
         server = server.extension(extension);
     }
@@ -44,6 +56,15 @@ async fn serve(extensions: Vec<AgentExtension>) -> anyhow::Result<String> {
 
 /// Sends a message over the HTTP+JSON binding, activating `activated` when set.
 async fn send(url: &str, activated: Option<&str>) -> anyhow::Result<reqwest::Response> {
+    send_as(url, activated, None).await
+}
+
+/// As [`send`], also sending `token` as the bearer credential when set.
+async fn send_as(
+    url: &str,
+    activated: Option<&str>,
+    token: Option<&str>,
+) -> anyhow::Result<reqwest::Response> {
     let body = SendMessageRequest {
         message: Message::new(Role::User, vec![Part::text("hi")]),
         configuration: None,
@@ -56,6 +77,9 @@ async fn send(url: &str, activated: Option<&str>) -> anyhow::Result<reqwest::Res
         .json(&body);
     if let Some(uris) = activated {
         request = request.header("A2A-Extensions", uris);
+    }
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
     }
     Ok(request.send().await?)
 }
@@ -146,6 +170,15 @@ async fn an_activated_optional_extension_is_accepted_and_echoed() -> anyhow::Res
 
 /// A v0.3 `message/send`, activating `activated` in the v0.3 header when set.
 async fn send_v03(url: &str, activated: Option<&str>) -> anyhow::Result<reqwest::Response> {
+    let headers: Vec<(&str, &str)> = activated
+        .map(|uris| ("X-A2A-Extensions", uris))
+        .into_iter()
+        .collect();
+    send_v03_with(url, &headers).await
+}
+
+/// A v0.3 `message/send` with each header in `headers` set.
+async fn send_v03_with(url: &str, headers: &[(&str, &str)]) -> anyhow::Result<reqwest::Response> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -160,8 +193,8 @@ async fn send_v03(url: &str, activated: Option<&str>) -> anyhow::Result<reqwest:
     let mut request = reqwest::Client::new()
         .post(format!("{url}{V03_PATH}"))
         .json(&body);
-    if let Some(uris) = activated {
-        request = request.header("X-A2A-Extensions", uris);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
     Ok(request.send().await?)
 }
@@ -235,5 +268,173 @@ async fn the_v03_card_lists_declared_extensions() -> anyhow::Result<()> {
         card.pointer("/capabilities/extensions/0/required") == Some(&serde_json::Value::Bool(true)),
         "required flag lost: {card}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_refused_by_the_guard_is_not_echoed() -> anyhow::Result<()> {
+    let url = serve_agent(
+        agent(),
+        vec![extension(REQUIRED, Some(true))],
+        Some("secret"),
+    )
+    .await?;
+
+    // A 401 from the bearer guard leaves the activation unanswered.
+    let refused = send_as(&url, Some(REQUIRED), Some("wrong")).await?;
+    ensure!(
+        refused.status() == reqwest::StatusCode::UNAUTHORIZED,
+        "status {}",
+        refused.status()
+    );
+    ensure!(
+        refused.headers().get("a2a-extensions").is_none(),
+        "a 401 echoed the extensions"
+    );
+
+    // A call the handler answers echoes what it activated.
+    let answered = send_as(&url, Some(REQUIRED), Some("secret")).await?;
+    ensure!(
+        answered
+            .headers()
+            .get("a2a-extensions")
+            .is_some_and(|value| value == REQUIRED),
+        "a handled call did not echo"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_v1_route_ignores_the_v03_header() -> anyhow::Result<()> {
+    let url = serve(vec![extension(REQUIRED, Some(true))]).await?;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "SendMessage",
+        "params": SendMessageRequest {
+            message: Message::new(Role::User, vec![Part::text("hi")]),
+            configuration: None,
+            metadata: None,
+            tenant: None,
+        },
+    });
+    let post = |header: Option<&str>| {
+        let mut request = reqwest::Client::new()
+            .post(format!("{url}/jsonrpc"))
+            .header("A2A-Version", "1.0")
+            .json(&body);
+        if let Some(uris) = header {
+            request = request.header("X-A2A-Extensions", uris);
+        }
+        request
+    };
+
+    // Only the v0.3 header on the v1.0 route: still refused.
+    let refused: serde_json::Value = post(Some(REQUIRED)).send().await?.json().await?;
+    ensure!(
+        refused
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| message.contains(REQUIRED)),
+        "v0.3 header activated a v1.0 call: {refused}"
+    );
+
+    // The same body with the v1.0 header is accepted, so the body is not the cause.
+    let accepted: serde_json::Value = reqwest::Client::new()
+        .post(format!("{url}/jsonrpc"))
+        .header("A2A-Version", "1.0")
+        .header("A2A-Extensions", REQUIRED)
+        .json(&body)
+        .send()
+        .await?
+        .json()
+        .await?;
+    ensure!(
+        accepted.get("error").is_none(),
+        "v1.0 header refused: {accepted}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_v03_call_with_both_headers_activates_the_union() -> anyhow::Result<()> {
+    let url = serve(vec![
+        extension(OPTIONAL, None),
+        extension(REQUIRED, Some(true)),
+    ])
+    .await?;
+    // The required extension comes in the v1.0 header, the optional one in the v0.3 header.
+    let response = send_v03_with(
+        &url,
+        &[("X-A2A-Extensions", OPTIONAL), ("A2A-Extensions", REQUIRED)],
+    )
+    .await?;
+    let body: serde_json::Value = response.json().await?;
+    ensure!(body.get("error").is_none(), "union refused: {body}");
+    Ok(())
+}
+
+/// A reply turn of a mock model, as the client tests use.
+fn answering(text: &str) -> MockCompletionModel {
+    MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::text(text),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]])
+}
+
+#[tokio::test]
+async fn remote_agent_activates_the_extensions_it_is_given() -> anyhow::Result<()> {
+    let required = vec![extension(REQUIRED, Some(true))];
+
+    // v1.0 agent: refused without the extension, answers with it.
+    let v1 = serve_agent(
+        AgentBuilder::new(answering("v1 answer"))
+            .name("Echo")
+            .build(),
+        required.clone(),
+        None,
+    )
+    .await?;
+    let refused = RemoteAgent::connect(&v1).await?.send("hi", None).await;
+    ensure!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains(REQUIRED)),
+        "v1.0 call without the extension was not refused: {refused:?}"
+    );
+    let reply = RemoteAgent::builder(&v1)
+        .extension(REQUIRED)
+        .connect()
+        .await?
+        .send("hi", None)
+        .await?;
+    ensure!(reply.text == "v1 answer", "v1.0 reply: {reply:?}");
+
+    // v0.3 agent: the same, through the v0.3 header.
+    let v03 = format!(
+        "{}{V03_PATH}",
+        serve_agent(
+            AgentBuilder::new(answering("v0.3 answer"))
+                .name("Echo")
+                .build(),
+            required,
+            None,
+        )
+        .await?
+    );
+    let refused = RemoteAgent::connect(&v03).await?.send("hi", None).await;
+    ensure!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains(REQUIRED)),
+        "v0.3 call without the extension was not refused: {refused:?}"
+    );
+    let reply = RemoteAgent::builder(&v03)
+        .extension(REQUIRED)
+        .connect()
+        .await?
+        .send("hi", None)
+        .await?;
+    ensure!(reply.text == "v0.3 answer", "v0.3 reply: {reply:?}");
     Ok(())
 }

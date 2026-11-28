@@ -5,6 +5,10 @@
 - Added `A2aServer::extension(extension)`, which declares an A2A extension in the card's `capabilities.extensions`. The SDK refuses a request that does not activate a `required` extension, and the server echoes the activated extensions it declares in the `A2A-Extensions` response header. Unset, the card omits `extensions`.
 - Added `A2aServer::extended_card(card)`, the authenticated extended agent card. It is served only to callers with the bearer token, over `GetExtendedAgentCard` and `/rest/extendedAgentCard`, and the public card then advertises `capabilities.extendedAgentCard`. Without a `bearer_token` it stays off, with an error logged. Unset, nothing changes.
 - The v0.3 surface honors the v0.3 `X-A2A-Extensions` header: a `required` extension admits a v0.3 call that sends it, the v0.3 card lists `capabilities.extensions`, and activated extensions are echoed in `X-A2A-Extensions`. v0.3 calls that do not send the header are still refused by a `required` extension.
+- Added `RemoteAgentBuilder::extension(uri)`, repeatable. `RemoteAgent` now sends the activation header on every call (`A2A-Extensions` for v1.0 agents, `X-A2A-Extensions` for v0.3), so it can reach an agent that marks an extension `required`. Without it, a call is refused as before.
+- The `A2A-Extensions` response header is no longer set on a 401 from the bearer guard. It is set only on responses the handler produced, as the docs say.
+- A v0.3 `RemoteAgent::stream` call refused with a JSON-RPC error (for example a missing `required` extension) returns that error. Before, it ended with "the stream ended before the agent answered".
+- Docs: the README says that `GetExtendedAgentCard` needs every `required` extension activated, like other calls. It is not exempt.
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
