@@ -10,6 +10,7 @@ AgentCore runs an agent as an ARM64 container serving its HTTP protocol contract
 |---|---|
 | `POST /invocations` | Takes `{"prompt": "..."}`. Answers `{"response": "...", "status": "success"}`, or server-sent events (`{"text"}` as the model writes, then `{"response"}`) when the caller accepts `text/event-stream`. |
 | `GET /ping` | `{"status": "Healthy"}`, or `"HealthyBusy"` while work is open, with `time_of_last_update`. |
+| `GET /ws` | WebSocket. Each text message takes the `/invocations` body, and the reply comes back as frames. See [WebSocket (/ws)](#websocket-ws). |
 
 ```rust
 use rig_agent::Agent;
@@ -123,6 +124,42 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
   on the agent. The agent's setting is ignored when it is served through `AgentCoreApp`, so to
   record content, call `.record_content(true)` on the app. This is planned to change in 0.48
   (PR #42), so that an app setting left unset keeps the agent's.
+
+## WebSocket (/ws)
+
+`/ws` is the contract's WebSocket endpoint, served on the same port beside `/invocations`
+and `/ping`. It needs no setting.
+
+- Upgrade `GET /ws`. The session header (`X-Amzn-Bedrock-AgentCore-Runtime-Session-Id`)
+  names the session. Without it, a message's `session_id` does, or the connection gets its own.
+- Only JSON text messages are accepted: an object with a `prompt`, as the `/invocations` body
+  is. The contract also lists plain text and binary "based on application requirement"; this
+  crate does not read them, and such a message gets an error frame.
+- Replies are frames: `{"text", "session_id", "message_type": "agent_text"}` as the model
+  writes, then `{"response", "session_id", "message_type": "agent_response"}`. Errors are
+  `{"error", "status": "error", "message_type": "error"}`.
+- A connection has one run in flight. A message sent during a run gets a busy error frame.
+  Pings are answered during a run.
+- A message over `max_request_bytes` gets an error frame, and the connection closes.
+- A client that disconnects cancels the agent's run. A reply that has finished is still saved.
+- Open sockets are not capped and have no idle timeout. Bound the runs with
+  `max_concurrent_tasks` and `max_run_duration`.
+
+**Frame limits.** AgentCore Runtime limits a WebSocket
+[frame to 64 KB](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html)
+and a connection to
+[250 frames per second](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html).
+The [troubleshooting page](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-troubleshooting.html)
+says the connection closes when these are exceeded. So:
+
+- A prompt over 64 KB cannot be sent in one frame. `max_request_bytes` (2 MB by default) does
+  not lift the AWS limit.
+- Text deltas go out at most once per 10 ms, so a fast model stays under 100 text frames a
+  second, well inside 250. Deltas are gathered, not dropped.
+- A final reply over 64 KB gets an error frame instead of the answer. Its text was already
+  streamed in `agent_text` frames, or use `/invocations` for it.
+
+The AWS pages give no close codes or ping/pong rules for `/ws`; the WebSocket defaults apply.
 
 ## Verified on AWS
 

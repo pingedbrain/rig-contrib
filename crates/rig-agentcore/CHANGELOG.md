@@ -2,6 +2,11 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- `/ws`: a WebSocket endpoint on the contract's path, beside `/invocations` and `/ping`. Each JSON text message takes the `/invocations` body; replies are frames with the same events, plus `session_id` and `message_type`. Text deltas are gathered per 10 ms, and frames stay under AgentCore's 64 KB limit; one run is in flight per connection.
+- A `/ws` run stops when its client disconnects, and its turn is not saved. `/invocations` is unchanged.
+
 ## 0.47.5 (2026-11-28)
 
 - Examples: `serve` exports traces over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, so its spans can be seen locally. Unset, it sets up no telemetry, as before. The example takes rig-otel's `otlp` feature as a dev-dependency; the library is unchanged.
