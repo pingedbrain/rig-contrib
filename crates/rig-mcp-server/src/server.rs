@@ -82,6 +82,7 @@ pub struct McpServer {
     pub(crate) bearer: Option<String>,
     pub(crate) allowed_hosts: Option<Vec<String>>,
     pub(crate) max_request_bytes: usize,
+    pub(crate) ping: bool,
 }
 
 struct Entry {
@@ -112,7 +113,19 @@ impl McpServer {
             bearer: None,
             allowed_hosts: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            ping: false,
         }
+    }
+
+    /// Also serve `GET /ping` on the HTTP router, answering
+    /// `{"status": "Healthy"}`, the health route AWS Bedrock AgentCore Runtime
+    /// recommends for MCP servers. Off by default: a router that already has
+    /// its own `/ping` would clash with it. The route takes no bearer token and
+    /// no `Host` check; `/mcp` keeps both. HTTP only.
+    #[must_use]
+    pub fn ping_route(mut self) -> Self {
+        self.ping = true;
+        self
     }
 
     /// The version clients see. Defaults to this crate's version.
