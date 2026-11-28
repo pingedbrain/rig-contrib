@@ -56,6 +56,7 @@
 )]
 
 mod catalog;
+mod completion;
 mod content;
 mod history;
 #[cfg(feature = "otel")]
@@ -63,6 +64,7 @@ mod otel;
 mod server;
 mod transport;
 
+pub use completion::{CompletionRequest, CompletionTarget};
 pub use history::{DEFAULT_HISTORY_TOKENS, DEFAULT_MAX_CONTEXTS};
 pub use server::{
     BuildError, DEFAULT_MAX_CONCURRENT_CALLS, DEFAULT_MAX_RUN_DURATION, McpServer, Presentation,
