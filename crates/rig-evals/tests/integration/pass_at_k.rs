@@ -59,6 +59,18 @@ async fn mixed_outcomes_give_exact_pass_at_k_and_pass_hat_k() {
     assert_close(report.pass_at_k("contains", 3), 1.0);
     assert_close(report.pass_hat_k("contains", 3), 1.0 / 3.0);
 
+    let markdown = report.to_markdown();
+    assert!(
+        markdown.contains(
+            "| Evaluator | Pass rate | pass@k | pass^k | Threshold | Mean | Passed | Result |"
+        ),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("| contains | 67% | 100% | 33% | 100% | 0.67 | 6/9 | FAIL |"),
+        "{markdown}"
+    );
+
     let summary = report.summary.first().expect("one evaluator");
     assert_eq!(summary.pass_at_k, report.pass_at_k("contains", 3));
     assert_eq!(summary.pass_hat_k, report.pass_hat_k("contains", 3));

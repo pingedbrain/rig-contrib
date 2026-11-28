@@ -111,14 +111,18 @@ pub struct EvaluatorSummary {
     /// `count`, `pass_rate` and `mean`.
     #[serde(default)]
     pub not_applicable: usize,
-    /// pass@k with k = the repetitions: the chance that at least one of k
-    /// trials of a case passed, averaged over the cases with at least k
-    /// applicable trials (`None` when there are none). Equals `pass_rate`
-    /// with one repetition. See [`Report::pass_at_k`].
+    /// pass@k with k = the repetitions: an estimate of the chance that at
+    /// least one of k trials of a case passed, averaged over the cases with
+    /// at least k applicable trials (`None` when there are none). A case
+    /// with fewer applicable trials (for example, one with N/A trials) is
+    /// left out. Errored trials count as scores, as in `pass_rate`. Equals
+    /// `pass_rate` with one repetition. See [`Report::pass_at_k`].
     #[serde(default)]
     pub pass_at_k: Option<f64>,
-    /// pass^k with k = the repetitions: the chance that all k trials of a
-    /// case passed, averaged the same way. See [`Report::pass_hat_k`].
+    /// pass^k with k = the repetitions: an estimate of the chance that all k
+    /// trials of a case passed, averaged the same way (cases with fewer than
+    /// k applicable trials are left out; errored trials count as scores, as
+    /// in `pass_rate`). See [`Report::pass_hat_k`].
     #[serde(default)]
     pub pass_hat_k: Option<f64>,
 }
@@ -295,10 +299,12 @@ impl Report {
             .map(|summary| summary.pass_rate)
     }
 
-    /// An evaluator's pass@k (Chen et al. 2021): per case, the chance that at
-    /// least one of `k` of its trials passed, from its `n` applicable trials
-    /// with `c` passed, as `1 - C(n - c, k) / C(n, k)`; then the mean over the
-    /// cases with `n >= k`. `None` when `k` is 0 or no case has `k` trials.
+    /// An evaluator's pass@k estimate (Chen et al. 2021): per case, the chance
+    /// that at least one of `k` of its trials passed, from its `n` applicable
+    /// trials with `c` passed, as `1 - C(n - c, k) / C(n, k)`; then the mean
+    /// over the cases with `n >= k`. Cases with fewer applicable trials (for
+    /// example, N/A trials) are left out; errored trials count as scores, as in
+    /// `pass_rate`. `None` when `k` is 0 or no case has `k` trials.
     /// With `k = n` it is the share of cases with any pass.
     pub fn pass_at_k(&self, evaluator: &str, k: usize) -> Option<f64> {
         mean_over_cases(&self.trials, evaluator, k, pass_at)

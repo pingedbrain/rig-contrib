@@ -150,7 +150,8 @@ threshold, so CI test views show the failures.
 
 With repetitions, `pass_at_k` and `pass_hat_k` on each evaluator summary say more than the pass rate.
 pass@k is the chance that at least one of k runs of a case passed; pass^k is the chance that all k did.
-Both are averaged over the cases, with k = repetitions. `Report::pass_at_k(name, k)` and
+Both are estimates, averaged over the cases, with k = repetitions. A case with fewer applicable
+trials (for example, N/A trials) is left out. Errored trials count as scores, as in `pass_rate`. `Report::pass_at_k(name, k)` and
 `Report::pass_hat_k(name, k)` take another k. With three runs, a case that passed 2 of 3 gives:
 
 ```text
