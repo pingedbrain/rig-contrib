@@ -248,7 +248,9 @@ fn serve_with_push(agent: Agent, token: &str) -> A2aServer {
 
 Saving a config checks its URL: it must be `https` (`http` only with
 `allow_unguarded_push_urls()`), on the allowlist if one is set, and not a literal IP in
-100.64.0.0/10, 64:ff9b::/96, 2002::/16 or ::a.b.c.d/96.
+100.64.0.0/10, 64:ff9b::/96, 2002::/16 or ::a.b.c.d/96. The config `id` is at most
+256 bytes and the `token` at most 4096 bytes; longer values are refused. An empty
+`id` is allowed, since the A2A spec makes it optional.
 
 When a webhook is called, the SDK refuses these, including names that resolve to them and
 redirects to them: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16,
