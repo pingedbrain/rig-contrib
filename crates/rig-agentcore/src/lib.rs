@@ -665,7 +665,7 @@ async fn save(inner: &Inner, session: &str, messages: Vec<Message>) {
 
 /// Stream the reply as server-sent events, one JSON object per event.
 fn stream(app: AgentCoreApp, run: Run) -> Response {
-    let body = futures::stream::unfold(events(app, run), |mut receiver| async move {
+    let body = futures::stream::unfold(events(app, run, false), |mut receiver| async move {
         let data = receiver.recv().await?;
         Some((
             Ok::<_, Infallible>(Event::default().data(data.to_string())),
@@ -678,7 +678,11 @@ fn stream(app: AgentCoreApp, run: Run) -> Response {
 /// The run's events as JSON objects: `{"text": ...}` as the model writes, then
 /// `{"response": ...}` with the whole answer, or `{"error": ...}`. The run goes
 /// on in a spawned task; the receiver ends when it does.
-fn events(app: AgentCoreApp, run: Run) -> mpsc::UnboundedReceiver<serde_json::Value> {
+fn events(
+    app: AgentCoreApp,
+    run: Run,
+    cancel_on_disconnect: bool,
+) -> mpsc::UnboundedReceiver<serde_json::Value> {
     let Run {
         session,
         prompt,
@@ -691,8 +695,6 @@ fn events(app: AgentCoreApp, run: Run) -> mpsc::UnboundedReceiver<serde_json::Va
         async move {
             let _slot = slot;
             let _busy = busy;
-            let watch = sender.clone();
-            let turn = async move {
             let inner = &app.inner;
             let deadline = deadline_of(inner.max_run);
             let history = match within(deadline, history_of(inner, &session)).await {
@@ -715,7 +717,17 @@ fn events(app: AgentCoreApp, run: Run) -> mpsc::UnboundedReceiver<serde_json::Va
                 .record_content_telemetry(inner.record_content)
                 .stream();
             loop {
-                let item = match within(deadline, run.next()).await {
+                // Only the agent's run is cancelled when the client goes (and only
+                // on /ws). Saving a finished answer is not, so it is always kept.
+                let next = if cancel_on_disconnect {
+                    tokio::select! {
+                        () = sender.closed() => return,
+                        next = within(deadline, run.next()) => next,
+                    }
+                } else {
+                    within(deadline, run.next()).await
+                };
+                let item = match next {
                     Ok(Some(item)) => item,
                     Ok(None) => break,
                     Err(_) => {
@@ -746,13 +758,6 @@ fn events(app: AgentCoreApp, run: Run) -> mpsc::UnboundedReceiver<serde_json::Va
                 }
             }
             let _ = sender.send(json!({"error": "the agent run ended without an answer"}));
-            };
-            // The receiver is gone when the client is: the run stops here, so
-            // an abandoned turn is not saved and the agent is not called again.
-            tokio::select! {
-                () = watch.closed() => {}
-                () = turn => {}
-            }
         }
         .instrument(span),
     );
@@ -846,7 +851,8 @@ async fn converse(
                     Some(run) => {
                         running = Some(Running {
                             session,
-                            events: events(app.clone(), run),
+                            events: events(app.clone(), run, true),
+                            stashed: None,
                         });
                     }
                     None => {
@@ -872,19 +878,8 @@ async fn converse(
 struct Running {
     session: String,
     events: mpsc::UnboundedReceiver<serde_json::Value>,
-}
-
-/// The next frame of the run in flight, or `None` when that run has ended.
-/// Waits forever when no run is in flight; the caller's condition rules that out.
-async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> {
-    match running {
-        Some(running) => running
-            .events
-            .recv()
-            .await
-            .map(|event| frame(&event, &running.session)),
-        None => std::future::pending().await,
-    }
+    /// An event read while text was gathered, sent on the next call.
+    stashed: Option<serde_json::Value>,
 }
 
 const BINARY: &str = "binary messages are not supported; send a text message holding a JSON object";
@@ -898,8 +893,58 @@ async fn send(socket: &mut WebSocket, frame: serde_json::Value) -> bool {
         .is_ok()
 }
 
+/// Text deltas that arrive within this window go out in one frame, so a model
+/// that streams a token at a time sends at most 100 text frames a second. The
+/// WebSocket frame rate limit is 250 frames a second per connection.
+const TEXT_WINDOW: Duration = Duration::from_millis(10);
+
+/// Text gathered into one frame stops at this many bytes, well under the
+/// 64 KB frame limit.
+const TEXT_FRAME_BYTES: usize = 16 * 1024;
+
+/// The WebSocket frame size limit AgentCore Runtime enforces.
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// The next frame of the run in flight, or `None` when that run has ended.
+/// Waits forever when no run is in flight; the caller's condition rules that out.
+async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> {
+    let Some(running) = running else {
+        return std::future::pending().await;
+    };
+    let event = match running.stashed.take() {
+        Some(event) => event,
+        None => running.events.recv().await?,
+    };
+    let Some(mut text) = text_of(&event).map(str::to_owned) else {
+        return Some(frame(&event, &running.session));
+    };
+    let window = tokio::time::sleep(TEXT_WINDOW);
+    tokio::pin!(window);
+    while text.len() < TEXT_FRAME_BYTES {
+        tokio::select! {
+            () = &mut window => break,
+            next = running.events.recv() => match next {
+                None => break,
+                Some(next) => match text_of(&next) {
+                    Some(more) => text.push_str(more),
+                    None => {
+                        running.stashed = Some(next);
+                        break;
+                    }
+                },
+            },
+        }
+    }
+    Some(frame(&json!({"text": text}), &running.session))
+}
+
+fn text_of(event: &serde_json::Value) -> Option<&str> {
+    event.get("text").and_then(serde_json::Value::as_str)
+}
+
 /// An event from [`events`] as a frame: the same object, with the session and
-/// the kind of message it is.
+/// the kind of message it is. A frame over the 64 KB limit becomes an error
+/// frame, since the connection would otherwise be closed.
 fn frame(event: &serde_json::Value, session: &str) -> serde_json::Value {
     let kind = if event.get("error").is_some() {
         "error"
@@ -912,6 +957,11 @@ fn frame(event: &serde_json::Value, session: &str) -> serde_json::Value {
     if let Some(object) = frame.as_object_mut() {
         object.insert("session_id".to_owned(), json!(session));
         object.insert("message_type".to_owned(), json!(kind));
+    }
+    if frame.to_string().len() > MAX_FRAME_BYTES {
+        return error_frame(
+            "the reply is larger than the 64 KB WebSocket frame limit; its text was streamed in agent_text frames, or use /invocations",
+        );
     }
     frame
 }

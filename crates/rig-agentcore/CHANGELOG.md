@@ -4,8 +4,8 @@ Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
 ## Unreleased
 
-- `/ws`: a WebSocket endpoint on the contract's path, beside `/invocations` and `/ping`. Each JSON text message takes the `/invocations` body; replies are frames with the same events, plus `session_id` and `message_type`. Messages are limited to `max_request_bytes`, and one run is in flight per connection.
-- A run now stops when its client disconnects, on `/ws` and on streamed `/invocations`; the turn is not saved.
+- `/ws`: a WebSocket endpoint on the contract's path, beside `/invocations` and `/ping`. Each JSON text message takes the `/invocations` body; replies are frames with the same events, plus `session_id` and `message_type`. Text deltas are gathered per 10 ms, and frames stay under AgentCore's 64 KB limit; one run is in flight per connection.
+- A `/ws` run stops when its client disconnects, and its turn is not saved. `/invocations` is unchanged.
 
 ## 0.47.5 (2026-11-28)
 

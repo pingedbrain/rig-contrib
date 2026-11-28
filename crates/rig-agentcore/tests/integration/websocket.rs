@@ -143,13 +143,59 @@ async fn a_prompt_streams_events_then_the_final_message() {
     send(&mut socket, json!({"prompt": "Say hello"}).to_string()).await;
     let frames = frames_until_end(&mut socket).await;
 
+    // Deltas that arrive within the text window share a frame, so only the
+    // joined text is fixed.
+    let text: String = frames
+        .iter()
+        .filter_map(|frame| frame.get("text").and_then(Value::as_str))
+        .collect();
+    assert_eq!(text, "Hello.");
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame.get("session_id") == Some(&json!("s")))
+    );
     assert_eq!(
-        frames,
+        frames.last(),
+        Some(&json!({"response": "Hello.", "session_id": "s", "message_type": "agent_response"}))
+    );
+}
+
+#[tokio::test]
+async fn a_reply_over_the_frame_limit_is_an_error_frame_not_a_closed_connection() {
+    let chunk = "a".repeat(20 * 1024);
+    let mut turn: Vec<MockStreamEvent> = (0..5)
+        .map(|_| MockStreamEvent::text(chunk.clone()))
+        .collect();
+    turn.push(MockStreamEvent::final_response_with_default_usage());
+    let model = MockCompletionModel::from_stream_turns([
+        turn,
         vec![
-            json!({"text": "Hel", "session_id": "s", "message_type": "agent_text"}),
-            json!({"text": "lo.", "session_id": "s", "message_type": "agent_text"}),
-            json!({"response": "Hello.", "session_id": "s", "message_type": "agent_response"}),
-        ]
+            MockStreamEvent::text("still here"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let address = serve(AgentCoreApp::new(AgentBuilder::new(model).build())).await;
+    let mut socket = connect(address, None).await;
+
+    send(&mut socket, json!({"prompt": "long"}).to_string()).await;
+    let frames = frames_until_end(&mut socket).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame.to_string().len() <= 64 * 1024)
+    );
+    assert_eq!(
+        frames.last().and_then(|frame| frame.get("message_type")),
+        Some(&json!("error"))
+    );
+
+    // The connection is still usable.
+    send(&mut socket, json!({"prompt": "short"}).to_string()).await;
+    let answered = frames_until_end(&mut socket).await;
+    assert_eq!(
+        answered.last().and_then(|frame| frame.get("response")),
+        Some(&json!("still here"))
     );
 }
 
@@ -338,5 +384,52 @@ async fn during_a_run_pings_are_answered_and_another_message_is_busy() {
             .and_then(Value::as_str)
             .is_some_and(|text| text.contains("busy")),
         "{busy:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_client_releases_its_slot_for_the_next_run() {
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(Notify::new());
+    let agent = AgentBuilder::new(parking_model())
+        .tool(Parked {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        })
+        .build();
+    let address = serve(AgentCoreApp::new(agent).max_concurrent_tasks(1)).await;
+
+    let mut socket = connect(address, Some("s")).await;
+    send(&mut socket, json!({"prompt": "abandoned"}).to_string()).await;
+    timeout(WAIT, started.notified())
+        .await
+        .expect("the run started");
+    drop(socket);
+    timeout(WAIT, dropped.notified())
+        .await
+        .expect("the run was cancelled with its client");
+
+    // The slot is released as the cancelled task ends, a moment after the tool
+    // future drops, so a refused run is retried until the slot is free.
+    let mut socket = connect(address, Some("s")).await;
+    let answered = timeout(WAIT, async {
+        loop {
+            send(&mut socket, json!({"prompt": "after"}).to_string()).await;
+            let frames = frames_until_end(&mut socket).await;
+            if frames
+                .last()
+                .and_then(|frame| frame.get("response"))
+                .is_some()
+            {
+                return frames;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a second run started");
+    assert_eq!(
+        answered.last().and_then(|frame| frame.get("response")),
+        Some(&json!("fresh"))
     );
 }
