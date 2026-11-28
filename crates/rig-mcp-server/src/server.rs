@@ -147,13 +147,13 @@ impl McpServer {
         self
     }
 
-    /// Icons clients may show for the server. Each `src` must be an `http://`
-    /// or `https://` URL or a `data:` URI, or serving fails with
+    /// Add an icon clients may show for the server. Its `src` must be an
+    /// `http://` or `https://` URL or a `data:` URI, or serving fails with
     /// [`BuildError::InvalidIcon`]. Optional: left out of `initialize` unless
-    /// set.
+    /// set. Icons keep the order they were added in.
     #[must_use]
-    pub fn icons(mut self, icons: Vec<Icon>) -> Self {
-        self.icons = icons;
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icons.push(icon);
         self
     }
 
@@ -536,6 +536,7 @@ pub struct Presentation {
 
 impl Presentation {
     /// Nothing set: no title, no icons.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }

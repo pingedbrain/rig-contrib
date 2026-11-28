@@ -114,7 +114,7 @@ use rig_mcp_server::rmcp::model::Icon;
 fn docs_server() -> McpServer {
     McpServer::new("docs")
         .title("Docs")
-        .icons(vec![Icon::new("https://example.com/docs.png")])
+        .icon(Icon::new("https://example.com/docs.png"))
         .resource_presented(
             "docs://style",
             "style",
@@ -127,7 +127,7 @@ fn docs_server() -> McpServer {
 }
 ```
 
-- `title(..)` and `icons(..)` on the server set them in `initialize`.
+- `title(..)` and `icon(..)` on the server set them in `initialize`; call `icon` once per icon.
 - `tool_presented`, `dynamic_tool_presented`, `resource_presented` and `prompt_presented`
   take a `Presentation` (a title and icons) after the arguments their plain form takes.
   `tool`, `resource` and `prompt` are the same with nothing set.
