@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Example `console`: `RIG_MODEL=opencode-go/<model>` (key in `OPENCODE_GO_API_KEY`) or `RIG_MODEL=<id>` (OpenRouter) runs it on a live model. Unset, it stays scripted and needs no key. The dev-dependency on rig-core enables `reqwest` and `rustls`; the library is unchanged.
 - Fix: `gen_ai.client.token.usage` counted a run's tokens twice when the app did not wrap the run in `agent_span()`. Rig's own `invoke_agent` span carries the run's totals, and those were recorded next to the chat spans' (a run with 80 input tokens showed 160). Token usage is now recorded from model-call spans only. Totals without `agent_span` were doubled before: dashboards that summed the metric will now show the correct, halved totals. Runs with `agent_span` are unchanged.
 - `rig.token.usage` records cached input, cache creation and reasoning tokens from `chat` spans, by `rig.token.type` (`cache_read`, `cache_creation`, `reasoning`). The spec revision checked ([gen-ai-token-metrics.md](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md), `main`, 2026-11-28) has no `gen_ai.token.type` value for them, so they stay out of `gen_ai.client.token.usage`, which is unchanged.
 

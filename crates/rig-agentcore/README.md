@@ -305,7 +305,7 @@ export IMAGE=$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com/$REPO:latest
 
    Send a second call with the same `--runtime-session-id` and a prompt such as
    `What is my name?`. The runtime's logs show that the second request carries the first
-   turn's messages. Without `OPENROUTER_MODEL` and `OPENROUTER_API_KEY` in the runtime's
+   turn's messages. Without `RIG_MODEL` (or `OPENROUTER_MODEL`) and its key in the runtime's
    environment, the example answers with a scripted model. Keep API keys out of plain
    environment variables: use AWS Secrets Manager.
 
