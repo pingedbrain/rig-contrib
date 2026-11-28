@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -494,25 +495,24 @@ impl McpServer {
         self
     }
 
-    /// Answer `completion/complete` with `complete`, which gets the prompt or
-    /// resource template, the argument, what the client has typed for it, and
-    /// the arguments already resolved. It returns the candidates; the server
-    /// sends at most 100 and sets `hasMore` when it cuts the list. Filtering
-    /// by the typed value is up to `complete`.
+    /// Answer `completion/complete` with `complete`. It gets a
+    /// [`CompletionRequest`] (the prompt or resource, the argument, the value
+    /// typed so far, and the arguments already resolved) and returns the
+    /// candidates. The server sends at most 100 and sets `hasMore` when it cuts
+    /// the list. Filtering by the typed value is up to `complete`.
     ///
-    /// Setting a completer advertises the `completions` capability. Without
-    /// one, the capability is absent and `completion/complete` is refused as
-    /// an unknown method. An error from `complete` reaches the client as an
-    /// internal JSON-RPC error with a fixed message; its text is logged by kind
-    /// only, not sent.
-    ///
-    /// The function runs on the request's task and blocks it, so keep it
-    /// quick.
+    /// A request for a prompt, argument, or resource the server does not offer is
+    /// refused with invalid params (`-32602`) before `complete` runs. Setting a
+    /// completer advertises the `completions` capability. Without one, the
+    /// capability is absent and `completion/complete` is refused as an unknown
+    /// method. An error from `complete` reaches the client as an internal
+    /// JSON-RPC error with a fixed message; its text is logged by kind only and
+    /// not sent.
     ///
     /// ```no_run
     /// use rig_mcp_server::{CompletionRequest, CompletionTarget, McpServer};
     ///
-    /// let server = McpServer::new("docs").completer(|request: &CompletionRequest| {
+    /// let server = McpServer::new("docs").completer(|request: CompletionRequest| async move {
     ///     let topics = ["rust", "ruby", "python"];
     ///     let matches = match &request.target {
     ///         CompletionTarget::Prompt(name) if name == "explain" => topics
@@ -526,14 +526,28 @@ impl McpServer {
     /// });
     /// ```
     #[must_use]
-    pub fn completer<F, E>(mut self, complete: F) -> Self
+    pub fn completer<F, Fut, E>(mut self, complete: F) -> Self
     where
-        F: Fn(&CompletionRequest) -> Result<Vec<String>, E> + Send + Sync + 'static,
+        F: Fn(CompletionRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<String>, E>> + Send + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.completer = Some(Arc::new(move |request: &CompletionRequest| {
-            complete(request).map_err(|error| -> crate::completion::BoxError { Box::new(error) })
-        }));
+        self.completer =
+            Some(
+                Arc::new(
+                    move |request: CompletionRequest| -> BoxFuture<
+                        'static,
+                        Result<Vec<String>, crate::completion::BoxError>,
+                    > {
+                        let answer = complete(request);
+                        Box::pin(async move {
+                            answer
+                                .await
+                                .map_err(|error| -> crate::completion::BoxError { Box::new(error) })
+                        })
+                    },
+                ),
+            );
         self
     }
 
@@ -834,7 +848,8 @@ impl ServerHandler for Handler {
         request: CompleteRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, McpError> {
-        let Some(completer) = &self.0.server.completer else {
+        let server = &self.0.server;
+        let Some(completer) = &server.completer else {
             return Err(McpError::method_not_found::<CompleteRequestMethod>());
         };
         let target = match request.r#ref {
@@ -842,17 +857,55 @@ impl ServerHandler for Handler {
             Reference::Resource(resource) => CompletionTarget::Resource(resource.uri),
             _ => return Err(McpError::invalid_params("unsupported reference", None)),
         };
+        match &target {
+            CompletionTarget::Prompt(name) => {
+                let entry = server
+                    .prompts
+                    .iter()
+                    .find(|entry| entry.prompt.name == *name)
+                    .ok_or_else(|| {
+                        McpError::invalid_params(format!("no prompt named `{name}`"), None)
+                    })?;
+                let declared = entry
+                    .prompt
+                    .arguments
+                    .iter()
+                    .flatten()
+                    .any(|argument| argument.name == request.argument.name);
+                if !declared {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "prompt `{name}` has no argument `{}`",
+                            request.argument.name
+                        ),
+                        None,
+                    ));
+                }
+            }
+            CompletionTarget::Resource(uri) => {
+                if !server
+                    .resources
+                    .iter()
+                    .any(|entry| entry.resource.uri == *uri)
+                {
+                    return Err(McpError::invalid_params(
+                        format!("no resource at `{uri}`"),
+                        None,
+                    ));
+                }
+            }
+        }
         let context = request
             .context
             .and_then(|context| context.arguments)
             .unwrap_or_default();
-        let input = CompletionRequest {
+        let input = CompletionRequest::new(
             target,
-            argument: request.argument.name,
-            value: request.argument.value,
+            request.argument.name,
+            request.argument.value,
             context,
-        };
-        let values = completer(&input).map_err(|_| {
+        );
+        let values = completer(input).await.map_err(|_| {
             tracing::warn!(kind = "completion", "completer failed");
             McpError::internal_error("completion failed", None)
         })?;
