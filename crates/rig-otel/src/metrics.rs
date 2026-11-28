@@ -250,21 +250,6 @@ where
                 self.tokens.record(count, &attributes);
             }
         }
-        // Cached input and reasoning tokens are subsets of the counts above.
-        // They go under `rig.token.type`: the GenAI spec has no value for them
-        // on `gen_ai.client.token.usage`.
-        for (kind, count) in [
-            ("cache_read", operation.cache_read_tokens),
-            ("cache_creation", operation.cache_creation_tokens),
-            ("reasoning", operation.reasoning_tokens),
-        ] {
-            if let Some(count) = count {
-                let mut attributes = attributes.clone();
-                attributes.push(KeyValue::new("rig.token.type", kind));
-                self.extra_tokens.record(count, &attributes);
-            }
-        }
-
         // Attributes: the agent, the tool, and the error type on a
         // failure. Only these; the rest of the span stays out of the metrics.
         let mut labels = Vec::new();
@@ -298,6 +283,23 @@ where
             // One `chat` span per model request attempt (retries and hook-rejected
             // turns included).
             "chat" => {
+                // Cached input and reasoning tokens are subsets of the chat
+                // span's input and output counts. They go under
+                // `rig.token.type`, not `gen_ai.token.type`: the spec revision
+                // checked has no value for them on `gen_ai.client.token.usage`. Only
+                // chat spans carry them, so an agent span with the same totals
+                // does not record them twice.
+                for (kind, count) in [
+                    ("cache_read", operation.cache_read_tokens),
+                    ("cache_creation", operation.cache_creation_tokens),
+                    ("reasoning", operation.reasoning_tokens),
+                ] {
+                    if let Some(count) = count {
+                        let mut attributes = attributes.clone();
+                        attributes.push(KeyValue::new("rig.token.type", kind));
+                        self.extra_tokens.record(count, &attributes);
+                    }
+                }
                 self.requests.add(1, &labels);
                 self.request_duration.record(elapsed, &labels);
             }

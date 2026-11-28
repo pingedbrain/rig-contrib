@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `rig.token.usage` records cached input, cache creation and reasoning tokens from `chat` spans, by `rig.token.type` (`cache_read`, `cache_creation`, `reasoning`). The GenAI spec has no `gen_ai.token.type` value for them, so they stay out of `gen_ai.client.token.usage`, which is unchanged.
+- `rig.token.usage` records cached input, cache creation and reasoning tokens from `chat` spans, by `rig.token.type` (`cache_read`, `cache_creation`, `reasoning`). The spec revision checked ([gen-ai-token-metrics.md](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md), `main`, 2026-11-28) has no `gen_ai.token.type` value for them, so they stay out of `gen_ai.client.token.usage`, which is unchanged.
 
 ## 0.47.5 (2026-11-28)
 

@@ -590,8 +590,23 @@ async fn cache_and_reasoning_tokens_become_rig_token_usage() {
     let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
     let kind = |name: &str| ("rig.token.type".to_owned(), name.to_owned());
 
-    // One point per kind, from the chat span that reported it, and nothing
-    // under gen_ai.token.type for these.
+    // Exactly three points, all from the chat span that reported them: none
+    // from invoke_agent, which carries the same totals.
+    let extra: Vec<_> = sums
+        .iter()
+        .filter(|(metric, _, _)| metric == "rig.token.usage")
+        .collect();
+    assert_eq!(extra.len(), 3, "{sums:#?}");
+    assert!(
+        extra.iter().all(|(_, attrs, _)| attrs.contains(&chat)
+            && !attrs.contains(&(
+                "gen_ai.operation.name".to_owned(),
+                "invoke_agent".to_owned()
+            ))),
+        "{sums:#?}"
+    );
+
+    // One point per kind, and nothing under gen_ai.token.type for these.
     for (name, expected) in [("cache_read", 20), ("cache_creation", 10), ("reasoning", 1)] {
         let found: Vec<u64> = sums
             .iter()
