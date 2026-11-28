@@ -328,6 +328,38 @@ The public card then says `capabilities.extendedAgentCard: true`. Without a bear
 token the extended card stays off and an error is logged. It is never served to
 callers without the token. The v0.3 surface has no extended card.
 
+## Agent extensions
+
+An A2A extension is declared with `A2aServer::extension`. It appears in the card's
+`capabilities.extensions`. Call it once per extension. Unset, the card omits
+`extensions`:
+
+```rust
+use rig_a2a::{A2aServer, AgentExtension};
+use rig_agent::Agent;
+
+/// Serve an agent that declares one optional extension.
+fn serve_with_extension(agent: Agent, url: &str) -> A2aServer {
+    let extension = AgentExtension {
+        uri: "https://example.com/ext/citations/v1".to_owned(),
+        description: Some("Citations for each answer.".to_owned()),
+        required: Some(false),
+        params: None,
+    };
+    A2aServer::new(agent, url).extension(extension)
+}
+```
+
+A client activates an extension with the `A2A-Extensions` header, comma-separated or
+repeated. The server echoes the activated extensions it declares in the response's
+`A2A-Extensions` header. An extension marked `required: true` is enforced by the SDK:
+a request that does not activate it gets `ExtensionSupportRequiredError`. The agent run
+does not see which extensions a request activated.
+
+The v0.3 surface does not list extensions. The SDK's required check reads only the
+v1 header, so a `required` extension also refuses v0.3 calls. Declare `required` only
+for peers that send `A2A-Extensions`.
+
 ## Examples
 
 | Example | What |
