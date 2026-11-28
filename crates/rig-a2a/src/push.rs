@@ -16,6 +16,11 @@ use tokio::sync::Mutex;
 pub(crate) const MAX_PUSH_CONFIGS_PER_TASK: usize = 10;
 /// Most push configs the server holds across all tasks.
 pub(crate) const MAX_PUSH_CONFIGS_TOTAL: usize = 10_000;
+/// Longest push config `id` a client may set, in bytes. Empty is allowed:
+/// the A2A spec makes `id` optional and sets no rule on its value.
+pub(crate) const MAX_PUSH_CONFIG_ID_BYTES: usize = 256;
+/// Longest push config `token` a client may set, in bytes.
+pub(crate) const MAX_PUSH_CONFIG_TOKEN_BYTES: usize = 4096;
 /// How long one webhook POST may take before it counts as failed.
 pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -113,7 +118,9 @@ struct Held {
 /// The checks: the URL parses; its scheme is `https` (or `http` when
 /// unguarded URLs are allowed); its host is on the allowlist, if one is set;
 /// and a literal IP host is not in a range the SDK guard misses (see
-/// [`literal_range_refused_v4`] and [`literal_range_refused_v6`]).
+/// [`literal_range_refused_v4`] and [`literal_range_refused_v6`]); the id is at
+/// most [`MAX_PUSH_CONFIG_ID_BYTES`] and the token at most
+/// [`MAX_PUSH_CONFIG_TOKEN_BYTES`].
 ///
 /// Caps: [`MAX_PUSH_CONFIGS_PER_TASK`] per task, and [`MAX_PUSH_CONFIGS_TOTAL`]
 /// overall. The total counts configs this store has saved since it started.
@@ -134,6 +141,12 @@ pub(crate) struct CheckedPushStore {
 fn too_many(what: &str, max: usize) -> A2AError {
     A2AError::invalid_params(format!(
         "too many push notification configs {what} (max {max})"
+    ))
+}
+
+fn too_long(what: &str, max: usize) -> A2AError {
+    A2AError::invalid_params(format!(
+        "push notification config {what} is too long (max {max} bytes)"
     ))
 }
 
@@ -257,6 +270,20 @@ impl PushConfigStore for CheckedPushStore {
         config: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.check_url(&config.url)?;
+        if config
+            .id
+            .as_ref()
+            .is_some_and(|id| id.len() > MAX_PUSH_CONFIG_ID_BYTES)
+        {
+            return Err(too_long("id", MAX_PUSH_CONFIG_ID_BYTES));
+        }
+        if config
+            .token
+            .as_ref()
+            .is_some_and(|token| token.len() > MAX_PUSH_CONFIG_TOKEN_BYTES)
+        {
+            return Err(too_long("token", MAX_PUSH_CONFIG_TOKEN_BYTES));
+        }
         let mut held = self.held.lock().await;
         // Re-saving an existing config replaces it and does not count again.
         let replacing = match &config.id {
@@ -394,6 +421,38 @@ mod tests {
         assert!(
             tasks.get("task-0").await.unwrap().is_none(),
             "task-0 was purged"
+        );
+    }
+
+    /// The id and token caps: a value at the cap is saved, one byte over is refused.
+    #[tokio::test]
+    async fn config_id_and_token_length_is_capped() {
+        let store = wrapper(Arc::new(InMemoryTaskStore::new()));
+        let at_cap_id = TaskPushNotificationConfig {
+            id: Some("i".repeat(MAX_PUSH_CONFIG_ID_BYTES)),
+            ..config("t")
+        };
+        store.save(at_cap_id).await.unwrap();
+        let over_id = TaskPushNotificationConfig {
+            id: Some("i".repeat(MAX_PUSH_CONFIG_ID_BYTES + 1)),
+            ..config("t")
+        };
+        assert!(
+            store.save(over_id).await.is_err(),
+            "id one byte over the cap"
+        );
+        let at_cap_token = TaskPushNotificationConfig {
+            token: Some("k".repeat(MAX_PUSH_CONFIG_TOKEN_BYTES)),
+            ..config("t")
+        };
+        store.save(at_cap_token).await.unwrap();
+        let over_token = TaskPushNotificationConfig {
+            token: Some("k".repeat(MAX_PUSH_CONFIG_TOKEN_BYTES + 1)),
+            ..config("t")
+        };
+        assert!(
+            store.save(over_token).await.is_err(),
+            "token one byte over the cap"
         );
     }
 

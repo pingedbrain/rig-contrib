@@ -25,7 +25,16 @@ const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// with the variable that set it. `path` is the signal's default path, used
 /// when only the base variable is set.
 pub(crate) fn resolve(signal_var: &str, path: &str) -> (String, Option<String>) {
-    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    resolve_from(signal_var, path, |name| std::env::var(name).ok())
+}
+
+/// [`resolve`] with the variables read through `lookup`.
+fn resolve_from(
+    signal_var: &str,
+    path: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (String, Option<String>) {
+    let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
     let (name, value, is_base) = if let Some(value) = set(signal_var) {
         (signal_var, value, false)
     } else if let Some(value) = set(BASE_VAR) {
@@ -193,5 +202,64 @@ impl<E: PushMetricExporter> PushMetricExporter for Metrics<E> {
 
     fn temporality(&self) -> Temporality {
         self.inner.temporality()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_from;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |var| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == var)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    #[test]
+    fn a_base_with_trailing_slashes_joins_to_one_path() {
+        for base in [
+            "http://collector:4318",
+            "http://collector:4318/",
+            "http://collector:4318//",
+        ] {
+            let pairs = [("OTEL_EXPORTER_OTLP_ENDPOINT", base)];
+            let lookup = env(&pairs);
+            assert_eq!(
+                resolve_from("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "v1/traces", lookup),
+                ("http://collector:4318/v1/traces".to_owned(), None),
+                "base {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_base_that_is_not_http_is_reported_and_still_joined() {
+        let lookup = env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4318/")]);
+        let (url, problem) =
+            resolve_from("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "v1/traces", lookup);
+        assert_eq!(url, "collector:4318/v1/traces");
+        let problem = problem.expect("a problem is reported");
+        assert!(
+            problem.starts_with("OTEL_EXPORTER_OTLP_ENDPOINT=collector:4318/ is not an http"),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn an_http_base_without_a_host_is_reported() {
+        let lookup = env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://")]);
+        let (_, problem) = resolve_from("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "v1/traces", lookup);
+        assert!(problem.is_some(), "an empty host cannot be reached");
+    }
+
+    #[test]
+    fn with_no_variables_the_default_base_is_used() {
+        let (url, problem) =
+            resolve_from("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "v1/traces", env(&[]));
+        assert_eq!(url, "http://localhost:4318/v1/traces");
+        assert_eq!(problem, None);
     }
 }

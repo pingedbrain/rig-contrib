@@ -148,6 +148,18 @@ nondeterministic agent. `Report::passed()` is false when any evaluator misses it
 threshold: use it as the exit code. The JUnit report has one test case per trial and per
 threshold, so CI test views show the failures.
 
+With repetitions, `pass_at_k` and `pass_hat_k` on each evaluator summary say more than the pass rate.
+pass@k is the chance that at least one of k runs of a case passed; pass^k is the chance that all k did.
+Both are estimates, averaged over the cases, with k = repetitions. A case with fewer applicable
+trials (for example, N/A trials) is left out. Errored trials count as scores, as in `pass_rate`. `Report::pass_at_k(name, k)` and
+`Report::pass_hat_k(name, k)` take another k. With three runs, a case that passed 2 of 3 gives:
+
+```text
+repetitions 3, one case passing 2 of 3 runs
+pass@2 = 1 - C(1, 2) / C(3, 2) = 1
+pass^2 = C(2, 2) / C(3, 2)     = 1/3
+```
+
 ## Compare two runs
 
 `Report::compare` takes a baseline report and returns a `Comparison` with the candidate's

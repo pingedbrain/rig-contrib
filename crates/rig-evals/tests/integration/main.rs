@@ -22,6 +22,7 @@ mod multi_turn;
 #[cfg(feature = "multiagent")]
 mod multiagent;
 mod output;
+mod pass_at_k;
 mod target;
 mod telemetry;
 mod timeout;
