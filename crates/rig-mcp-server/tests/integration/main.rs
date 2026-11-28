@@ -2,6 +2,7 @@
 //! one binary.
 
 mod catalog;
+mod completion;
 mod health;
 mod host;
 mod limits;
