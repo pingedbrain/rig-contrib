@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use anyhow::ensure;
-use rig_mcp_server::McpServer;
+use rig_mcp_server::{BuildError, McpServer};
 use rmcp::ServiceError;
 use rmcp::model::{
     ErrorCode, GetPromptRequestParams, PromptArgument, PromptMessage, ReadResourceRequestParams,
@@ -39,6 +39,33 @@ fn server() -> McpServer {
                 )]
             },
         )
+}
+
+#[test]
+fn duplicate_resource_uris_and_prompt_names_are_refused_at_build() {
+    let twice = McpServer::new("test")
+        .resource("memo://intro", "intro", "text/plain", "one")
+        .resource("memo://intro", "again", "text/plain", "two");
+    assert!(
+        matches!(twice.into_router(), Err(BuildError::DuplicateResource(uri)) if uri == "memo://intro")
+    );
+
+    let twice = McpServer::new("test")
+        .prompt(
+            "explain",
+            "First.",
+            vec![],
+            |_: &HashMap<String, String>| Vec::new(),
+        )
+        .prompt(
+            "explain",
+            "Second.",
+            vec![],
+            |_: &HashMap<String, String>| Vec::new(),
+        );
+    assert!(
+        matches!(twice.into_router(), Err(BuildError::DuplicatePrompt(name)) if name == "explain")
+    );
 }
 
 #[tokio::test]

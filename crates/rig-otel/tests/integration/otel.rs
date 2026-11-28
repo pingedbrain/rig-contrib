@@ -537,3 +537,131 @@ async fn tool_calls_and_model_requests_become_rig_metrics() {
     assert!(!find(&points, "gen_ai.client.operation.duration", &[]).is_empty());
     assert!(!find(&points, "gen_ai.client.token.usage", &[]).is_empty());
 }
+
+/// Usage with cached input, cache creation and reasoning tokens reported.
+fn cached_tokens(input: u64, output: u64) -> Usage {
+    let mut usage = tokens(input, output);
+    usage.cached_input_tokens = Some(20);
+    usage.cache_creation_input_tokens = Some(10);
+    usage.reasoning_tokens = Some(1);
+    usage
+}
+
+/// One run whose second model request reports cache and reasoning tokens.
+async fn run_with_cached_tokens() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("call-1", "add", json!({"a": 2, "b": 40})).with_usage(tokens(30, 5)),
+        MockTurn::text("42").with_usage(cached_tokens(50, 2)),
+    ]);
+    let agent = AgentBuilder::new(model)
+        .name("calculator")
+        .tool(Add)
+        .default_max_turns(3)
+        .build();
+    agent.prompt("What is 2 + 40?").await.unwrap();
+}
+
+/// The sum of each histogram's data points: name, sorted attributes, sum.
+fn histogram_sums(captured: &Captured) -> Vec<(String, Vec<(String, String)>, u64)> {
+    let resource_metrics = captured.metrics.get_finished_metrics().unwrap();
+    let last = resource_metrics.last().expect("metrics exported");
+    let mut out = Vec::new();
+    for scope in last.scope_metrics() {
+        for metric in scope.metrics() {
+            if let AggregatedMetrics::U64(MetricData::Histogram(h)) = metric.data() {
+                for p in h.data_points() {
+                    let mut attributes: Vec<(String, String)> = p
+                        .attributes()
+                        .map(|kv| (kv.key.as_str().to_owned(), kv.value.to_string()))
+                        .collect();
+                    attributes.sort();
+                    out.push((metric.name().to_owned(), attributes, p.sum()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn cache_and_reasoning_tokens_become_rig_token_usage() {
+    let captured = capture(run_with_cached_tokens).await;
+    let sums = histogram_sums(&captured);
+    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
+    let kind = |name: &str| ("rig.token.type".to_owned(), name.to_owned());
+
+    // Exactly three points, all from the chat span that reported them: none
+    // from invoke_agent, which carries the same totals.
+    let extra: Vec<_> = sums
+        .iter()
+        .filter(|(metric, _, _)| metric == "rig.token.usage")
+        .collect();
+    assert_eq!(extra.len(), 3, "{sums:#?}");
+    assert!(
+        extra.iter().all(|(_, attrs, _)| attrs.contains(&chat)
+            && !attrs.contains(&(
+                "gen_ai.operation.name".to_owned(),
+                "invoke_agent".to_owned()
+            ))),
+        "{sums:#?}"
+    );
+
+    // One point per kind, and nothing under gen_ai.token.type for these.
+    for (name, expected) in [("cache_read", 20), ("cache_creation", 10), ("reasoning", 1)] {
+        let found: Vec<u64> = sums
+            .iter()
+            .filter(|(metric, attrs, _)| {
+                metric == "rig.token.usage" && attrs.contains(&chat) && attrs.contains(&kind(name))
+            })
+            .map(|(_, _, sum)| *sum)
+            .collect();
+        assert_eq!(found, [expected], "{name}: {sums:#?}");
+    }
+    assert!(
+        !sums.iter().any(
+            |(_, attrs, _)| attrs.iter().any(|(k, v)| k == "gen_ai.token.type"
+                && ["cache_read", "cache_creation", "reasoning"].contains(&v.as_str()))
+        ),
+        "{sums:#?}"
+    );
+
+    // The input and output records are unchanged: the cached and reasoning
+    // tokens are not added to them. The chat spans only: `invoke_agent`
+    // carries the same totals again.
+    let chat_total = |token_type: &str| -> u64 {
+        sums.iter()
+            .filter(|(metric, attrs, _)| {
+                metric == "gen_ai.client.token.usage"
+                    && attrs.contains(&chat)
+                    && attrs.contains(&("gen_ai.token.type".to_owned(), token_type.to_owned()))
+            })
+            .map(|(_, _, sum)| *sum)
+            .sum()
+    };
+    assert_eq!(
+        (chat_total("input"), chat_total("output")),
+        (80, 7),
+        "{sums:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_span_without_cache_or_reasoning_tokens_records_none() {
+    // `run_agent` reports input and output tokens only.
+    let captured = capture(run_agent).await;
+    let sums = histogram_sums(&captured);
+
+    assert!(
+        !sums
+            .iter()
+            .any(|(metric, _, _)| metric == "rig.token.usage"),
+        "{sums:#?}"
+    );
+    // Input and output, one point each for the chat spans.
+    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
+    let token_points: Vec<_> = sums
+        .iter()
+        .filter(|(metric, attrs, _)| metric == "gen_ai.client.token.usage" && attrs.contains(&chat))
+        .collect();
+    assert_eq!(token_points.len(), 2, "{sums:#?}");
+}
