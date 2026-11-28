@@ -28,7 +28,8 @@ const TOKEN_BUCKETS: [f64; 14] = [
 
 /// Records `gen_ai.client.operation.duration` for every span with a
 /// `gen_ai.operation.name` (Rig's `chat`, `execute_tool`, `invoke_agent`)
-/// and `gen_ai.client.token.usage` for the ones that report tokens.
+/// and `gen_ai.client.token.usage` for the ones that report tokens. Cached
+/// input and reasoning tokens go to `rig.token.usage`, by `rig.token.type`.
 ///
 /// Also derives tool and model-request metrics from the same spans:
 /// `execute_tool` spans give the tool counts, durations and errors, and
@@ -38,6 +39,7 @@ const TOKEN_BUCKETS: [f64; 14] = [
 pub(crate) struct GenAiMetrics {
     duration: Histogram<f64>,
     tokens: Histogram<u64>,
+    extra_tokens: Histogram<u64>,
     tool_calls: Counter<u64>,
     tool_successes: Counter<u64>,
     tool_errors: Counter<u64>,
@@ -59,6 +61,14 @@ impl GenAiMetrics {
                 .u64_histogram("gen_ai.client.token.usage")
                 .with_unit("{token}")
                 .with_description("Number of input and output tokens used")
+                .with_boundaries(TOKEN_BUCKETS.to_vec())
+                .build(),
+            extra_tokens: meter
+                .u64_histogram("rig.token.usage")
+                .with_unit("{token}")
+                .with_description(
+                    "Cached input and reasoning tokens, by rig.token.type. Subsets of the input and output tokens, not added to them",
+                )
                 .with_boundaries(TOKEN_BUCKETS.to_vec())
                 .build(),
             tool_calls: meter
@@ -115,6 +125,9 @@ struct Operation {
     error: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
 }
 
 impl Operation {
@@ -130,6 +143,11 @@ impl Operation {
             "error.type" => self.error = Some(value),
             "gen_ai.usage.input_tokens" => self.input_tokens = value.parse().ok(),
             "gen_ai.usage.output_tokens" => self.output_tokens = value.parse().ok(),
+            "gen_ai.usage.cache_read.input_tokens" => self.cache_read_tokens = value.parse().ok(),
+            "gen_ai.usage.cache_creation.input_tokens" => {
+                self.cache_creation_tokens = value.parse().ok();
+            }
+            "gen_ai.usage.reasoning_tokens" => self.reasoning_tokens = value.parse().ok(),
             _ => {}
         }
     }
@@ -230,6 +248,20 @@ where
                 let mut attributes = attributes.clone();
                 attributes.push(KeyValue::new("gen_ai.token.type", kind));
                 self.tokens.record(count, &attributes);
+            }
+        }
+        // Cached input and reasoning tokens are subsets of the counts above.
+        // They go under `rig.token.type`: the GenAI spec has no value for them
+        // on `gen_ai.client.token.usage`.
+        for (kind, count) in [
+            ("cache_read", operation.cache_read_tokens),
+            ("cache_creation", operation.cache_creation_tokens),
+            ("reasoning", operation.reasoning_tokens),
+        ] {
+            if let Some(count) = count {
+                let mut attributes = attributes.clone();
+                attributes.push(KeyValue::new("rig.token.type", kind));
+                self.extra_tokens.record(count, &attributes);
             }
         }
 
