@@ -99,8 +99,40 @@ fn docs_server() -> McpServer {
   arguments the client passed, all strings keyed by name, and returns the messages. A
   call without a required argument gets an invalid-params error.
 
-Resource templates, resource subscriptions, list-changed notifications and completion
-for prompt arguments are not supported; their capabilities are not advertised.
+Resource templates, resource subscriptions and list-changed notifications are not
+supported. Argument completion is opt-in, see below.
+
+## Argument completion
+
+`completer(f)` answers `completion/complete` for prompt arguments and resource-template
+variables. `f` gets the prompt name or template URI, the argument name, what the client
+has typed, and the arguments already resolved. It returns the candidates.
+
+```rust
+use rig_mcp_server::{CompletionRequest, CompletionTarget, McpServer};
+
+fn docs_server() -> McpServer {
+    McpServer::new("docs").completer(|request: &CompletionRequest| {
+        let topics = ["rust", "ruby", "python"];
+        let found = match &request.target {
+            CompletionTarget::Prompt(name) if name == "explain" => topics
+                .iter()
+                .filter(|topic| topic.starts_with(request.value.as_str()))
+                .map(|topic| topic.to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok::<_, std::io::Error>(found)
+    })
+}
+```
+
+- Without a completer the `completions` capability is not advertised, and
+  `completion/complete` is refused as an unknown method.
+- The server sends at most 100 values. When it cuts the list, `hasMore` is `true`
+  and `total` is the full count.
+- An error from the completer reaches the client as an internal error with the message
+  `completion failed`. The error text is logged by kind only and not sent.
 
 ## Titles and icons
 
@@ -258,6 +290,6 @@ mcp_echo_server`). CI runs both, plus MSRV and `cargo-deny`.
 
 ## Not supported
 
-MCP resource templates, resource subscriptions, list-changed notifications, prompt and
-resource completion, sampling and elicitation; the SEP-2663 tasks extension
+MCP resource templates, resource subscriptions, list-changed notifications, sampling and
+elicitation; the SEP-2663 tasks extension
 (long calls run to completion, reporting progress); OAuth (bearer only).

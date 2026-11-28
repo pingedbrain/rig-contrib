@@ -17,11 +17,12 @@ use rig_core::tool::{DynamicTool, Tool, ToolExecutionError, ToolOutput, tool_def
 use rig_memory::AsyncStore;
 use rig_memory::recent::{Recent, TokenBudget, view};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestMethod,
+    CompleteRequestParams, CompleteResult, CompletionInfo, ContentBlock, GetPromptRequestParams,
     GetPromptResponse, GetPromptResult, Icon, Implementation, InitializeResult, JsonObject,
     ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProgressNotificationParam, Prompt, PromptArgument, PromptMessage, PromptsCapability,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Reference, Resource,
     ResourceContents, ResourcesCapability, ServerCapabilities, ServerConfig, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
@@ -30,6 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::catalog::{Render, StaticPrompt, StaticResource};
+use crate::completion::{Completer, CompletionRequest, CompletionTarget};
 use crate::content::{image_blocks, tool_result};
 use crate::history::{
     DEFAULT_HISTORY_TOKENS, DEFAULT_MAX_CONTEXTS, HistoryStore, InMemory, Persistent,
@@ -85,6 +87,7 @@ pub struct McpServer {
     pub(crate) allowed_hosts: Option<Vec<String>>,
     pub(crate) max_request_bytes: usize,
     pub(crate) ping: bool,
+    completer: Option<Completer>,
 }
 
 struct Entry {
@@ -118,6 +121,7 @@ impl McpServer {
             allowed_hosts: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             ping: false,
+            completer: None,
         }
     }
 
@@ -394,7 +398,7 @@ impl McpServer {
     ///
     /// Another prompt with the same name makes serving fail with
     /// [`BuildError::DuplicatePrompt`]. Prompts are fixed: no list-changed
-    /// notifications and no completion for their arguments.
+    /// notifications. Their arguments complete through [`completer`](Self::completer).
     ///
     /// ```no_run
     /// use std::collections::HashMap;
@@ -487,6 +491,49 @@ impl McpServer {
 
     fn add_prompt(mut self, prompt: StaticPrompt) -> Self {
         self.prompts.push(prompt);
+        self
+    }
+
+    /// Answer `completion/complete` with `complete`, which gets the prompt or
+    /// resource template, the argument, what the client has typed for it, and
+    /// the arguments already resolved. It returns the candidates; the server
+    /// sends at most 100 and sets `hasMore` when it cuts the list. Filtering
+    /// by the typed value is up to `complete`.
+    ///
+    /// Setting a completer advertises the `completions` capability. Without
+    /// one, the capability is absent and `completion/complete` is refused as
+    /// an unknown method. An error from `complete` reaches the client as an
+    /// internal JSON-RPC error with a fixed message; its text is logged by kind
+    /// only, not sent.
+    ///
+    /// The function runs on the request's task and blocks it, so keep it
+    /// quick.
+    ///
+    /// ```no_run
+    /// use rig_mcp_server::{CompletionRequest, CompletionTarget, McpServer};
+    ///
+    /// let server = McpServer::new("docs").completer(|request: &CompletionRequest| {
+    ///     let topics = ["rust", "ruby", "python"];
+    ///     let matches = match &request.target {
+    ///         CompletionTarget::Prompt(name) if name == "explain" => topics
+    ///             .iter()
+    ///             .filter(|topic| topic.starts_with(request.value.as_str()))
+    ///             .map(|topic| topic.to_string())
+    ///             .collect(),
+    ///         _ => Vec::new(),
+    ///     };
+    ///     Ok::<_, std::io::Error>(matches)
+    /// });
+    /// ```
+    #[must_use]
+    pub fn completer<F, E>(mut self, complete: F) -> Self
+    where
+        F: Fn(&CompletionRequest) -> Result<Vec<String>, E> + Send + Sync + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.completer = Some(Arc::new(move |request: &CompletionRequest| {
+            complete(request).map_err(|error| -> crate::completion::BoxError { Box::new(error) })
+        }));
         self
     }
 
@@ -676,6 +723,9 @@ impl ServerHandler for Handler {
         if !server.prompts.is_empty() {
             capabilities.prompts = Some(PromptsCapability::default());
         }
+        if server.completer.is_some() {
+            capabilities.completions = Some(JsonObject::default());
+        }
         let mut implementation = Implementation::new(server.name.clone(), server.version.clone());
         implementation.title.clone_from(&server.title);
         implementation.icons = (!server.icons.is_empty()).then(|| server.icons.clone());
@@ -777,6 +827,45 @@ impl ServerHandler for Handler {
             result = result.with_description(description.clone());
         }
         Ok(GetPromptResponse::Complete(result))
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, McpError> {
+        let Some(completer) = &self.0.server.completer else {
+            return Err(McpError::method_not_found::<CompleteRequestMethod>());
+        };
+        let target = match request.r#ref {
+            Reference::Prompt(prompt) => CompletionTarget::Prompt(prompt.name),
+            Reference::Resource(resource) => CompletionTarget::Resource(resource.uri),
+            _ => return Err(McpError::invalid_params("unsupported reference", None)),
+        };
+        let context = request
+            .context
+            .and_then(|context| context.arguments)
+            .unwrap_or_default();
+        let input = CompletionRequest {
+            target,
+            argument: request.argument.name,
+            value: request.argument.value,
+            context,
+        };
+        let values = completer(&input).map_err(|_| {
+            tracing::warn!(kind = "completion", "completer failed");
+            McpError::internal_error("completion failed", None)
+        })?;
+        let found = values.len();
+        let truncated = found > CompletionInfo::MAX_VALUES;
+        let values: Vec<String> = values
+            .into_iter()
+            .take(CompletionInfo::MAX_VALUES)
+            .collect();
+        let total = u32::try_from(found).unwrap_or(u32::MAX);
+        let info = CompletionInfo::with_pagination(values, Some(total), truncated)
+            .map_err(|_| McpError::internal_error("completion failed", None))?;
+        Ok(CompleteResult::new(info))
     }
 
     async fn list_tools(
