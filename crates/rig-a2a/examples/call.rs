@@ -45,6 +45,8 @@ async fn main() -> anyhow::Result<()> {
             ReplyEvent::Text(more) => print!("{more}"),
             ReplyEvent::Rewrite(all) => print!("\n[rewrite]\n{all}"),
             ReplyEvent::Done(reply) => answer = Some(reply),
+            // A newer rig-a2a may add events; this example has no use for them.
+            _ => {}
         }
         std::io::stdout().flush()?;
     }

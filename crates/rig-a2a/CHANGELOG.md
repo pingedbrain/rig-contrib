@@ -2,6 +2,13 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+### Breaking
+
+- `RemoteError`, `FileContent` and `ReplyEvent` are `#[non_exhaustive]`. New variants can be added in a minor release without breaking callers. Migrate by adding a wildcard arm to every `match` on them, for example `_ => {}` where an unknown event can be ignored. Constructing and matching the existing variants still works.
+- The `Host` allowlist is on by default. `A2aServer` answers only to `localhost`, `127.0.0.1` and `[::1]` (any port), and other hosts get HTTP 403, cards included. Before, the header was not checked unless `allowed_hosts` was called. Migrate: if clients reach the server under another name, such as a public host name, call `allowed_hosts(["agent.example.com"])` with the names they send. It replaces the default list. To keep the old behavior, call `allow_any_host()`. `allow_any_host()` is new.
+
 ## 0.47.5 (2026-11-28)
 
 - Added `A2aServer::allowed_hosts`, an opt-in check on the `Host` header. A request, card included, whose host is not listed gets HTTP 403 before any agent work, which guards a local server without a bearer token against DNS rebinding. Unset, nothing changes.

@@ -1,20 +1,19 @@
-//! The `Host` allowlist: a request for another host gets 403, over loopback.
-#![cfg(not(target_family = "wasm"))]
+//! The `Host` allowlist: loopback names by default, a list that replaces
+//! them, and a switch that turns the check off.
 
 use anyhow::ensure;
 use rig_a2a::{A2aServer, RemoteAgent};
 use rig_agent::{Agent, AgentBuilder};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
-/// Bind first, then build the server at the bound URL.
-async fn serve_agent(agent: Agent, hosts: Option<&[&str]>) -> anyhow::Result<String> {
+/// Bind first, then build the server at the bound URL, with `configure` applied.
+async fn serve_agent(
+    agent: Agent,
+    configure: impl FnOnce(A2aServer) -> A2aServer,
+) -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
-    let mut server = A2aServer::new(agent, &url);
-    if let Some(hosts) = hosts {
-        server = server.allowed_hosts(hosts.iter().copied());
-    }
-    let app = server.into_router();
+    let app = configure(A2aServer::new(agent, &url)).into_router();
     tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
     Ok(url)
 }
@@ -40,26 +39,32 @@ async fn card_status(url: &str, host: &str) -> anyhow::Result<reqwest::StatusCod
     Ok(response.status())
 }
 
+fn port_of(url: &str) -> &str {
+    url.rsplit(':').next().unwrap_or_default()
+}
+
 #[tokio::test]
-async fn unset_allows_every_host() -> anyhow::Result<()> {
-    let url = serve_agent(echo("Hi"), None).await?;
-    ensure!(card_status(&url, "evil.example").await? == 200);
-    let agent = RemoteAgent::builder(url.clone()).connect().await?;
+async fn by_default_loopback_names_pass_with_any_port() -> anyhow::Result<()> {
+    let url = serve_agent(echo("Hi"), |server| server).await?;
+    let port = port_of(&url);
+
+    ensure!(card_status(&url, &format!("localhost:{port}")).await? == 200);
+    ensure!(card_status(&url, &format!("LOCALHOST:{port}")).await? == 200);
+    ensure!(card_status(&url, "127.0.0.1").await? == 200);
+    ensure!(card_status(&url, &format!("[::1]:{port}")).await? == 200);
+
+    // A client built from the URL sends a loopback Host, so it gets through.
+    let agent = RemoteAgent::connect(&url).await?;
     ensure!(agent.send("Hi", None).await?.text == "Hi");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_allowed_host_passes_and_another_gets_403() -> anyhow::Result<()> {
-    let url = serve_agent(echo("Hello"), Some(&["localhost", "127.0.0.1"])).await?;
-    let port = url.rsplit(':').next().unwrap_or_default();
+async fn by_default_another_host_gets_403_before_the_agent_runs() -> anyhow::Result<()> {
+    let url = serve_agent(echo("Hello"), |server| server).await?;
 
-    // Host names compare without case, and an entry without a port matches any port.
-    ensure!(card_status(&url, &format!("LOCALHOST:{port}")).await? == 200);
     ensure!(card_status(&url, "evil.example").await? == 403);
-    ensure!(card_status(&url, &format!("127.0.0.1:{port}")).await? == 200);
 
-    // A call with a foreign Host is refused before the agent runs.
     let refused = reqwest::Client::new()
         .post(format!("{url}/rest/message:send"))
         .header(reqwest::header::HOST, "evil.example")
@@ -70,9 +75,28 @@ async fn an_allowed_host_passes_and_another_gets_403() -> anyhow::Result<()> {
     ensure!(refused.status() == 403, "{}", refused.status());
     let body = refused.text().await?;
     ensure!(body.contains("Host not allowed"), "{body}");
+    Ok(())
+}
 
-    // A call with an allowed host still works.
+#[tokio::test]
+async fn allow_any_host_turns_the_check_off() -> anyhow::Result<()> {
+    let url = serve_agent(echo("Hi"), |server| server.allow_any_host()).await?;
+
+    ensure!(card_status(&url, "evil.example").await? == 200);
     let agent = RemoteAgent::connect(&url).await?;
-    ensure!(agent.send("Hi", None).await?.text == "Hello");
+    ensure!(agent.send("Hi", None).await?.text == "Hi");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explicit_list_replaces_the_default() -> anyhow::Result<()> {
+    let url = serve_agent(echo("Hello"), |server| {
+        server.allowed_hosts(["agent.example.com"])
+    })
+    .await?;
+    let port = port_of(&url);
+
+    ensure!(card_status(&url, "agent.example.com").await? == 200);
+    ensure!(card_status(&url, &format!("localhost:{port}")).await? == 403);
     Ok(())
 }

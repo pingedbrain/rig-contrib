@@ -55,12 +55,17 @@ pub struct A2aServer<S = InMemoryTaskStore> {
 /// The largest request body a server reads by default: 2 MiB.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
+/// The host names a server answers to until [`A2aServer::allowed_hosts`] replaces them.
+const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
 impl A2aServer {
     /// Serve `agent` at `url`, the base URL clients reach this server at.
     ///
     /// The card takes the agent's name and description, lists both bindings
     /// under `url`, accepts `text/plain` and `application/json` parts, and
-    /// declares one `chat` skill. Tasks live in an [`InMemoryTaskStore`],
+    /// declares one `chat` skill. Requests must name `localhost`, `127.0.0.1`
+    /// or `[::1]` in their `Host` header until
+    /// [`allowed_hosts`](Self::allowed_hosts) says otherwise. Tasks live in an [`InMemoryTaskStore`],
     /// which keeps finished tasks without limit unless
     /// [`terminal_task_limit`](Self::terminal_task_limit) is set.
     pub fn new(agent: Agent, url: impl AsRef<str>) -> Self {
@@ -71,7 +76,12 @@ impl A2aServer {
             store: InMemoryTaskStore::new(),
             url,
             bearer: None,
-            allowed_hosts: None,
+            allowed_hosts: Some(
+                LOOPBACK_HOSTS
+                    .iter()
+                    .map(|host| (*host).to_owned())
+                    .collect(),
+            ),
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             push: PushSettings::new(),
         }
@@ -184,14 +194,16 @@ impl<S: TaskStore> A2aServer<S> {
 
     /// Answer only requests whose `Host` header names one of `hosts`, and
     /// refuse the rest with HTTP 403 before any agent work. This guards a
-    /// local server against DNS rebinding, where a web page on another site
-    /// is pointed at `localhost`. Cards are checked too.
+    /// server against DNS rebinding, where a web page on another site is
+    /// pointed at it. Cards are checked too.
+    ///
+    /// This replaces the default list, `localhost`, `127.0.0.1` and `[::1]`.
+    /// Set the names clients use, such as your public host name, when the
+    /// server is reached under any other name.
     ///
     /// An entry is a host name such as `agent.example.com`, which matches
     /// any port, or `host:port`, which matches only that port. Host names
     /// compare without case. An empty list refuses every request.
-    ///
-    /// Off by default: without this call the `Host` header is not checked.
     #[must_use]
     pub fn allowed_hosts<I, H>(mut self, hosts: I) -> Self
     where
@@ -199,6 +211,16 @@ impl<S: TaskStore> A2aServer<S> {
         H: Into<String>,
     {
         self.allowed_hosts = Some(hosts.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Stop checking the `Host` header, so any host name reaches the server.
+    /// Only for a server whose name is not fixed, such as one behind a proxy
+    /// that rewrites `Host`, or one on a trusted network. A server reached
+    /// from a browser is open to DNS rebinding with this set.
+    #[must_use]
+    pub fn allow_any_host(mut self) -> Self {
+        self.allowed_hosts = None;
         self
     }
 

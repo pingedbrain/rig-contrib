@@ -47,6 +47,7 @@ const MAX_CARD_BYTES: usize = 1024 * 1024;
 
 /// Why a remote agent could not be reached or did not answer.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RemoteError {
     /// The agent answered with an A2A error.
     #[error("A2A error {}: {}", .0.code, .0.message)]
@@ -117,6 +118,7 @@ pub struct RemoteFile {
 
 /// Where a [`RemoteFile`]'s bytes are.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum FileContent {
     /// Sent inline.
     Bytes(Vec<u8>),
@@ -126,6 +128,7 @@ pub enum FileContent {
 
 /// What [`RemoteAgent::stream`] reports while an answer is written.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ReplyEvent {
     /// The task moved to this state (working, input required, ...).
     Status(TaskState),
