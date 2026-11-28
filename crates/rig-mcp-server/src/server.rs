@@ -18,7 +18,7 @@ use rig_memory::AsyncStore;
 use rig_memory::recent::{Recent, TokenBudget, view};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
-    GetPromptResponse, GetPromptResult, Implementation, InitializeResult, JsonObject,
+    GetPromptResponse, GetPromptResult, Icon, Implementation, InitializeResult, JsonObject,
     ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProgressNotificationParam, Prompt, PromptArgument, PromptMessage, PromptsCapability,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
@@ -72,6 +72,8 @@ pub struct McpServer {
     name: String,
     version: String,
     instructions: Option<String>,
+    title: Option<String>,
+    icons: Vec<Icon>,
     tools: Vec<Entry>,
     resources: Vec<StaticResource>,
     prompts: Vec<StaticPrompt>,
@@ -103,6 +105,8 @@ impl McpServer {
             name: name.into(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             instructions: None,
+            title: None,
+            icons: Vec::new(),
             tools: Vec::new(),
             resources: Vec::new(),
             prompts: Vec::new(),
@@ -132,6 +136,24 @@ impl McpServer {
     #[must_use]
     pub fn version(mut self, version: impl Into<String>) -> Self {
         self.version = version.into();
+        self
+    }
+
+    /// A human-readable title clients may show for the server. Optional: left
+    /// out of `initialize` unless set.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Icons clients may show for the server. Each `src` must be an `http://`
+    /// or `https://` URL or a `data:` URI, or serving fails with
+    /// [`BuildError::InvalidIcon`]. Optional: left out of `initialize` unless
+    /// set.
+    #[must_use]
+    pub fn icons(mut self, icons: Vec<Icon>) -> Self {
+        self.icons = icons;
         self
     }
 
@@ -231,13 +253,23 @@ impl McpServer {
     /// [`BuildError::DuplicateTool`].
     #[must_use]
     pub fn tool<T: Tool + 'static>(self, tool: T) -> Self {
+        self.tool_presented(tool, Presentation::default())
+    }
+
+    /// Expose a [`Tool`] as [`tool`](Self::tool) does, with a title and icons
+    /// for clients to show; see [`Presentation`].
+    ///
+    /// Another tool with the same name makes serving fail with
+    /// [`BuildError::DuplicateTool`].
+    #[must_use]
+    pub fn tool_presented<T: Tool + 'static>(self, tool: T, presentation: Presentation) -> Self {
         let definition = tool_definition(&tool);
         let adapter = Arc::new(ToolAdapter::new(tool));
         let run: RunTool = Arc::new(move |args| {
             let adapter = Arc::clone(&adapter);
             Box::pin(async move { adapter.run(args).await })
         });
-        self.add_tool(definition, run)
+        self.add_tool(definition, run, &presentation)
     }
 
     /// Expose a [`DynamicTool`] as itself; see [`tool`](Self::tool).
@@ -246,13 +278,23 @@ impl McpServer {
     /// [`BuildError::DuplicateTool`].
     #[must_use]
     pub fn dynamic_tool(self, tool: DynamicTool) -> Self {
+        self.dynamic_tool_presented(tool, Presentation::default())
+    }
+
+    /// Expose a [`DynamicTool`] with a title and icons; see
+    /// [`tool_presented`](Self::tool_presented).
+    ///
+    /// Another tool with the same name makes serving fail with
+    /// [`BuildError::DuplicateTool`].
+    #[must_use]
+    pub fn dynamic_tool_presented(self, tool: DynamicTool, presentation: Presentation) -> Self {
         let definition = tool.definition();
         let tool = Arc::new(tool);
         let run: RunTool = Arc::new(move |args| {
             let tool = Arc::clone(&tool);
             Box::pin(async move { tool.run(args).await })
         });
-        self.add_tool(definition, run)
+        self.add_tool(definition, run, &presentation)
     }
 
     /// Keep agent sessions in memory, at most `max` of them; the oldest one
@@ -315,16 +357,7 @@ impl McpServer {
         mime_type: impl Into<String>,
         text: impl Into<String>,
     ) -> Self {
-        let uri = uri.into();
-        let mime_type = mime_type.into();
-        let resource = Resource::new(uri.clone(), name).with_mime_type(mime_type.clone());
-        let contents = ResourceContents::TextResourceContents {
-            uri,
-            mime_type: Some(mime_type),
-            text: text.into(),
-            meta: None,
-        };
-        self.add_resource(StaticResource { resource, contents })
+        self.resource_presented(uri, name, mime_type, text, Presentation::default())
     }
 
     /// Offer a binary resource at `uri`. The bytes travel base64-encoded in
@@ -388,9 +421,40 @@ impl McpServer {
     where
         F: Fn(&HashMap<String, String>) -> Vec<PromptMessage> + Send + Sync + 'static,
     {
-        let prompt = Prompt::new(name, Some(description), Some(arguments));
-        let render: Render = Arc::new(render);
-        self.add_prompt(StaticPrompt { prompt, render })
+        self.prompt_presented(
+            name,
+            description,
+            arguments,
+            render,
+            Presentation::default(),
+        )
+    }
+
+    /// Expose a text resource as [`resource`](Self::resource) does, with a title
+    /// and icons for clients to show; see [`Presentation`].
+    ///
+    /// Another resource with the same URI makes serving fail with
+    /// [`BuildError::DuplicateResource`].
+    #[must_use]
+    pub fn resource_presented(
+        self,
+        uri: impl Into<String>,
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        text: impl Into<String>,
+        presentation: Presentation,
+    ) -> Self {
+        let uri = uri.into();
+        let mime_type = mime_type.into();
+        let mut resource = Resource::new(uri.clone(), name).with_mime_type(mime_type.clone());
+        presentation.apply_resource(&mut resource);
+        let contents = ResourceContents::TextResourceContents {
+            uri,
+            mime_type: Some(mime_type),
+            text: text.into(),
+            meta: None,
+        };
+        self.add_resource(StaticResource { resource, contents })
     }
 
     fn add_resource(mut self, resource: StaticResource) -> Self {
@@ -398,12 +462,40 @@ impl McpServer {
         self
     }
 
+    /// Offer a prompt as [`prompt`](Self::prompt) does, with a title and icons
+    /// for clients to show; see [`Presentation`].
+    ///
+    /// Another prompt with the same name makes serving fail with
+    /// [`BuildError::DuplicatePrompt`].
+    #[must_use]
+    pub fn prompt_presented<F>(
+        self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        arguments: Vec<PromptArgument>,
+        render: F,
+        presentation: Presentation,
+    ) -> Self
+    where
+        F: Fn(&HashMap<String, String>) -> Vec<PromptMessage> + Send + Sync + 'static,
+    {
+        let mut prompt = Prompt::new(name, Some(description), Some(arguments));
+        presentation.apply_prompt(&mut prompt);
+        let render: Render = Arc::new(render);
+        self.add_prompt(StaticPrompt { prompt, render })
+    }
+
     fn add_prompt(mut self, prompt: StaticPrompt) -> Self {
         self.prompts.push(prompt);
         self
     }
 
-    fn add_tool(self, definition: rig_core::completion::ToolDefinition, run: RunTool) -> Self {
+    fn add_tool(
+        self,
+        definition: rig_core::completion::ToolDefinition,
+        run: RunTool,
+        presentation: &Presentation,
+    ) -> Self {
         let mut tool = rmcp::model::Tool::new(
             definition.name.to_string(),
             definition.description,
@@ -417,6 +509,7 @@ impl McpServer {
         {
             tool = tool.with_annotations(annotations);
         }
+        presentation.apply_tool(&mut tool);
         self.add(Entry {
             tool,
             kind: Kind::Tool(run),
@@ -426,6 +519,58 @@ impl McpServer {
     fn add(mut self, entry: Entry) -> Self {
         self.tools.push(entry);
         self
+    }
+}
+
+/// The title and icons a client may show for a tool, resource or prompt.
+///
+/// Both are optional. An unset title or an empty icon list is left out of the
+/// listing, as before. Icon sources are checked when the server is served, see
+/// [`BuildError::InvalidIcon`].
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Presentation {
+    title: Option<String>,
+    icons: Vec<Icon>,
+}
+
+impl Presentation {
+    /// Nothing set: no title, no icons.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A human-readable title, such as "Look up weather".
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Add an icon. Icons keep the order they were added in.
+    #[must_use]
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icons.push(icon);
+        self
+    }
+
+    fn icon_list(&self) -> Option<Vec<Icon>> {
+        (!self.icons.is_empty()).then(|| self.icons.clone())
+    }
+
+    fn apply_tool(&self, tool: &mut rmcp::model::Tool) {
+        tool.title.clone_from(&self.title);
+        tool.icons = self.icon_list();
+    }
+
+    fn apply_resource(&self, resource: &mut Resource) {
+        resource.title.clone_from(&self.title);
+        resource.icons = self.icon_list();
+    }
+
+    fn apply_prompt(&self, prompt: &mut Prompt) {
+        prompt.title.clone_from(&self.title);
+        prompt.icons = self.icon_list();
     }
 }
 
@@ -445,6 +590,10 @@ pub enum BuildError {
     /// it gets.
     #[error("two prompts are named `{0}`")]
     DuplicatePrompt(String),
+    /// An icon's `src` is neither an `http://` or `https://` URL nor a `data:`
+    /// URI, so a client could not fetch it. Carries the `src` given.
+    #[error("icon source `{0}` is not an http(s) URL or a data: URI")]
+    InvalidIcon(String),
 }
 
 /// The server as an MCP handler, shared by every connection.
@@ -482,6 +631,16 @@ impl Handler {
                 return Err(BuildError::DuplicatePrompt(name.clone()));
             }
         }
+        check_icons(server.icons.iter())?;
+        for entry in &server.tools {
+            check_icons(entry.tool.icons.iter().flatten())?;
+        }
+        for resource in &server.resources {
+            check_icons(resource.resource.icons.iter().flatten())?;
+        }
+        for prompt in &server.prompts {
+            check_icons(prompt.prompt.icons.iter().flatten())?;
+        }
         Ok(Self(Arc::new(Inner { server, by_name })))
     }
 
@@ -489,6 +648,19 @@ impl Handler {
         let index = *self.0.by_name.get(name)?;
         self.0.server.tools.get(index)
     }
+}
+
+/// Each icon's `src` must be an `http(s)` URL or a `data:` URI, as the spec
+/// for icons (MCP 2025-11-25) allows.
+fn check_icons<'a>(icons: impl IntoIterator<Item = &'a Icon>) -> Result<(), BuildError> {
+    for icon in icons {
+        let src = icon.src.to_ascii_lowercase();
+        if !(src.starts_with("https://") || src.starts_with("http://") || src.starts_with("data:"))
+        {
+            return Err(BuildError::InvalidIcon(icon.src.clone()));
+        }
+    }
+    Ok(())
 }
 
 impl ServerHandler for Handler {
@@ -503,10 +675,10 @@ impl ServerHandler for Handler {
         if !server.prompts.is_empty() {
             capabilities.prompts = Some(PromptsCapability::default());
         }
-        let mut info = InitializeResult::new(capabilities).with_server_info(Implementation::new(
-            server.name.clone(),
-            server.version.clone(),
-        ));
+        let mut implementation = Implementation::new(server.name.clone(), server.version.clone());
+        implementation.title.clone_from(&server.title);
+        implementation.icons = (!server.icons.is_empty()).then(|| server.icons.clone());
+        let mut info = InitializeResult::new(capabilities).with_server_info(implementation);
         if let Some(instructions) = &server.instructions {
             info = info.with_instructions(instructions.clone());
         }

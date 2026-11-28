@@ -5,6 +5,7 @@ Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 ## Unreleased
 
 - `McpServer::ping_route()` (opt-in, off by default): the HTTP router also answers `GET /ping` with `{"status": "Healthy"}`, the health route AWS Bedrock AgentCore Runtime recommends for MCP servers. It takes no bearer token and no `Host` check; `/mcp` is unchanged.
+- Titles and icons (MCP 2025-11-25) are opt-in: `McpServer::title()` and `icons()` for the server, and `tool_presented`, `dynamic_tool_presented`, `resource_presented` and `prompt_presented` with a `Presentation` for each item. Unset fields stay out of the listings. Icon sources must be `http(s)` URLs or `data:` URIs (`BuildError::InvalidIcon`).
 
 ## 0.47.5 (2026-11-28)
 
