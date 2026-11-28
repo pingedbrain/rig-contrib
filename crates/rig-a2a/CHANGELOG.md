@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
+
+## 0.47.6 (2026-11-28)
 
 - Added `A2aServer::extension(extension)`, which declares an A2A extension in the card's `capabilities.extensions`. The SDK refuses a request that does not activate a `required` extension, and the server echoes the activated extensions it declares in the `A2A-Extensions` response header. Unset, the card omits `extensions`.
 - Added `A2aServer::extended_card(card)`, the authenticated extended agent card. It is served only to callers with the bearer token, over `GetExtendedAgentCard` and `/rest/extendedAgentCard`, and the public card then advertises `capabilities.extendedAgentCard`. Without a `bearer_token` it stays off, with an error logged. Unset, nothing changes.
@@ -9,11 +11,6 @@
 - The `A2A-Extensions` response header is no longer set on a 401 from the bearer guard. It is set only on responses the handler produced, as the docs say.
 - A v0.3 `RemoteAgent::stream` call refused with a JSON-RPC error (for example a missing `required` extension) returns that error. Before, it ended with "the stream ended before the agent answered".
 - Docs: the README says that `GetExtendedAgentCard` needs every `required` extension activated, like other calls. It is not exempt.
-
-Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
-
-## Unreleased
-
 - Push notification configs are refused when the `id` is over 256 bytes or the `token` is over 4096 bytes. Before, a client could store any length. The caps are in the README's push section.
 
 ## 0.47.5 (2026-11-28)

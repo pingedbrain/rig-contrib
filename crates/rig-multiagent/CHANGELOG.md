@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-multiagent 0.47.x works with Rig 0.47.
 
+## 0.47.6 (2026-11-28)
+
+- Tests: a corrupt checkpoint is refused on resume and never restarts the run.
+
 ## 0.47.5 (2026-11-28)
 
 - Examples: `swarm_graph` prints only the failure kind (for example `agent_failed`) and exits 1 when a run fails. It no longer prints the Rig error text, which can carry provider output.

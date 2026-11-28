@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "rig-a2a"
-version = "0.47.5"
+version = "0.47.6"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "rig-agentcore"
-version = "0.47.5"
+version = "0.47.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "rig-evals"
-version = "0.47.5"
+version = "0.47.6"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "rig-mcp-server"
-version = "0.47.5"
+version = "0.47.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "rig-multiagent"
-version = "0.47.5"
+version = "0.47.6"
 dependencies = [
  "futures",
  "opentelemetry",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "rig-otel"
-version = "0.47.5"
+version = "0.47.6"
 dependencies = [
  "async-trait",
  "aws-config",
