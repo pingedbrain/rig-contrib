@@ -20,7 +20,8 @@ pub(crate) type Completer = Arc<
 pub enum CompletionTarget {
     /// An argument of the prompt with this name.
     Prompt(String),
-    /// A resource, by the URI the server serves it at.
+    /// A resource, by the URI the server serves it at, or a resource template,
+    /// by its URI template (such as `memo://{id}`); the argument is then a variable.
     Resource(String),
 }
 

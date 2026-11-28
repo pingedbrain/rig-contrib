@@ -1,7 +1,7 @@
 //! The MCP server: which Rig agents and tools it exposes, and how it runs them.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,18 +21,19 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestMethod,
     CompleteRequestParams, CompleteResult, CompletionInfo, ContentBlock, GetPromptRequestParams,
     GetPromptResponse, GetPromptResult, Icon, Implementation, InitializeResult, JsonObject,
-    ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProgressNotificationParam, Prompt, PromptArgument, PromptMessage, PromptsCapability,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Reference, Resource,
-    ResourceContents, ResourcesCapability, ServerCapabilities, ServerConfig, ToolAnnotations,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ProgressNotificationParam, Prompt, PromptArgument, PromptMessage,
+    PromptsCapability, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Reference, Resource, ResourceContents, ResourceTemplate, ResourcesCapability,
+    ServerCapabilities, ServerConfig, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::catalog::{Render, StaticPrompt, StaticResource};
-use crate::completion::{Completer, CompletionRequest, CompletionTarget};
+use crate::catalog::{Piece, Render, StaticPrompt, StaticResource, StaticTemplate, TemplateVars};
+use crate::completion::{BoxError, Completer, CompletionRequest, CompletionTarget};
 use crate::content::{image_blocks, tool_result};
 use crate::history::{
     DEFAULT_HISTORY_TOKENS, DEFAULT_MAX_CONTEXTS, HistoryStore, InMemory, Persistent,
@@ -79,6 +80,7 @@ pub struct McpServer {
     icons: Vec<Icon>,
     tools: Vec<Entry>,
     resources: Vec<StaticResource>,
+    resource_templates: Vec<StaticTemplate>,
     prompts: Vec<StaticPrompt>,
     history: Arc<dyn HistoryStore>,
     window: Arc<dyn Recent>,
@@ -113,6 +115,7 @@ impl McpServer {
             icons: Vec::new(),
             tools: Vec::new(),
             resources: Vec::new(),
+            resource_templates: Vec::new(),
             prompts: Vec::new(),
             history: Arc::new(InMemory::new(DEFAULT_MAX_CONTEXTS)),
             window: Arc::new(TokenBudget::new(DEFAULT_HISTORY_TOKENS)),
@@ -352,8 +355,9 @@ impl McpServer {
     /// tells the client what the text is, such as `text/markdown`.
     ///
     /// Another resource with the same URI makes serving fail with
-    /// [`BuildError::DuplicateResource`]. Only fixed contents are offered: no
-    /// subscriptions, no list-changed notifications, no resource templates.
+    /// [`BuildError::DuplicateResource`]. Only fixed contents are offered here;
+    /// for URIs with variables see [`resource_template`](Self::resource_template).
+    /// No subscriptions and no list-changed notifications.
     #[must_use]
     pub fn resource(
         self,
@@ -464,6 +468,102 @@ impl McpServer {
 
     fn add_resource(mut self, resource: StaticResource) -> Self {
         self.resources.push(resource);
+        self
+    }
+
+    /// Offer a resource template, listed by `resources/templates/list`. Any URI
+    /// that matches `uri_template` is read with `read`, which gets the variables
+    /// the URI matched and returns the text. `description` and `mime_type` are
+    /// listed to the client.
+    ///
+    /// `uri_template` is an RFC 6570 template with simple `{name}` variables only:
+    /// each name is letters, digits or `_`, used once. A variable matches one path
+    /// segment (no literal `/`) and its value is percent-decoded, so `%2F` reads
+    /// as `/` inside the value. A URI whose value is not valid UTF-8 after decoding
+    /// is not found. For example `memo://{id}`. When two templates match a URI, the
+    /// one registered first is read. A malformed template, or a second one with the
+    /// same text, makes serving fail with
+    /// [`BuildError::InvalidResourceTemplate`] or
+    /// [`BuildError::DuplicateResourceTemplate`]. A static resource with the same
+    /// URI wins over a template.
+    ///
+    /// An error from `read` reaches the client as an internal JSON-RPC error with
+    /// a fixed message; its text is logged by kind only and not sent.
+    ///
+    /// ```no_run
+    /// use rig_mcp_server::{McpServer, TemplateVars};
+    ///
+    /// let server = McpServer::new("notes").resource_template(
+    ///     "memo://{id}",
+    ///     "memo",
+    ///     "A memo, by its id.",
+    ///     "text/plain",
+    ///     |vars: TemplateVars| async move {
+    ///         let id = vars.get("id").unwrap_or_default();
+    ///         Ok::<_, std::io::Error>(format!("memo {id}"))
+    ///     },
+    /// );
+    /// ```
+    #[must_use]
+    pub fn resource_template<F, Fut, E>(
+        self,
+        uri_template: impl Into<String>,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        mime_type: impl Into<String>,
+        read: F,
+    ) -> Self
+    where
+        F: Fn(TemplateVars) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.resource_template_presented(
+            uri_template,
+            name,
+            description,
+            mime_type,
+            Presentation::default(),
+            read,
+        )
+    }
+
+    /// Offer a resource template as [`resource_template`](Self::resource_template)
+    /// does, with a title and icons for clients to show; see [`Presentation`].
+    ///
+    /// Another template with the same text makes serving fail with
+    /// [`BuildError::DuplicateResourceTemplate`].
+    #[must_use]
+    pub fn resource_template_presented<F, Fut, E>(
+        mut self,
+        uri_template: impl Into<String>,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        mime_type: impl Into<String>,
+        presentation: Presentation,
+        read: F,
+    ) -> Self
+    where
+        F: Fn(TemplateVars) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let mut template = ResourceTemplate::new(uri_template, name)
+            .with_description(description)
+            .with_mime_type(mime_type);
+        presentation.apply_template(&mut template);
+        let read = Arc::new(
+            move |vars: TemplateVars| -> BoxFuture<'static, Result<String, BoxError>> {
+                let answer = read(vars);
+                Box::pin(async move {
+                    answer
+                        .await
+                        .map_err(|error| -> BoxError { Box::new(error) })
+                })
+            },
+        );
+        self.resource_templates
+            .push(StaticTemplate { template, read });
         self
     }
 
@@ -630,6 +730,11 @@ impl Presentation {
         resource.icons = self.icon_list();
     }
 
+    fn apply_template(&self, template: &mut ResourceTemplate) {
+        template.title.clone_from(&self.title);
+        template.icons = self.icon_list();
+    }
+
     fn apply_prompt(&self, prompt: &mut Prompt) {
         prompt.title.clone_from(&self.title);
         prompt.icons = self.icon_list();
@@ -656,6 +761,17 @@ pub enum BuildError {
     /// URI, so a client could not fetch it. Carries the `src` given.
     #[error("icon source `{0}` is not an http(s) URL or a data: URI")]
     InvalidIcon(String),
+    /// A resource template is malformed: an unclosed or empty `{}`, a variable
+    /// name that is not letters, digits or `_`, a stray `}`, or a variable used
+    /// twice. Carries the template given.
+    #[error(
+        "resource template `{0}` is malformed: use `{{name}}` once per name, with letters, digits or `_`"
+    )]
+    InvalidResourceTemplate(String),
+    /// Two resource templates have the same text, so a client could not tell
+    /// which one it reads.
+    #[error("two resource templates have the URI template `{0}`")]
+    DuplicateResourceTemplate(String),
 }
 
 /// The server as an MCP handler, shared by every connection.
@@ -665,6 +781,8 @@ pub(crate) struct Handler(Arc<Inner>);
 struct Inner {
     server: McpServer,
     by_name: HashMap<String, usize>,
+    /// The parsed pattern of each resource template, in the same order.
+    templates: Vec<Vec<Piece>>,
 }
 
 impl Handler {
@@ -679,19 +797,30 @@ impl Handler {
             }
             by_name.insert(name, index);
         }
-        let mut uris = std::collections::HashSet::with_capacity(server.resources.len());
+        let mut uris = HashSet::with_capacity(server.resources.len());
         for resource in &server.resources {
             let uri = &resource.resource.uri;
             if !uris.insert(uri.clone()) {
                 return Err(BuildError::DuplicateResource(uri.clone()));
             }
         }
-        let mut names = std::collections::HashSet::with_capacity(server.prompts.len());
+        let mut names = HashSet::with_capacity(server.prompts.len());
         for prompt in &server.prompts {
             let name = &prompt.prompt.name;
             if !names.insert(name.clone()) {
                 return Err(BuildError::DuplicatePrompt(name.clone()));
             }
+        }
+        let mut templates = Vec::with_capacity(server.resource_templates.len());
+        let mut texts = HashSet::with_capacity(server.resource_templates.len());
+        for template in &server.resource_templates {
+            let text = &template.template.uri_template;
+            let pieces = crate::catalog::parse(text)
+                .ok_or_else(|| BuildError::InvalidResourceTemplate(text.clone()))?;
+            if !texts.insert(text.clone()) {
+                return Err(BuildError::DuplicateResourceTemplate(text.clone()));
+            }
+            templates.push(pieces);
         }
         check_icons(server.icons.iter())?;
         for entry in &server.tools {
@@ -700,10 +829,17 @@ impl Handler {
         for resource in &server.resources {
             check_icons(resource.resource.icons.iter().flatten())?;
         }
+        for template in &server.resource_templates {
+            check_icons(template.template.icons.iter().flatten())?;
+        }
         for prompt in &server.prompts {
             check_icons(prompt.prompt.icons.iter().flatten())?;
         }
-        Ok(Self(Arc::new(Inner { server, by_name })))
+        Ok(Self(Arc::new(Inner {
+            server,
+            by_name,
+            templates,
+        })))
     }
 
     fn entry(&self, name: &str) -> Option<&Entry> {
@@ -731,7 +867,7 @@ impl ServerHandler for Handler {
         // Resources and prompts are advertised only when there are some, so a
         // server without them answers `initialize` as it always did.
         let mut capabilities = ServerCapabilities::builder().enable_tools().build();
-        if !server.resources.is_empty() {
+        if !server.resources.is_empty() || !server.resource_templates.is_empty() {
             capabilities.resources = Some(ResourcesCapability::default());
         }
         if !server.prompts.is_empty() {
@@ -767,23 +903,68 @@ impl ServerHandler for Handler {
         })
     }
 
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult {
+            resource_templates: self
+                .0
+                .server
+                .resource_templates
+                .iter()
+                .map(|entry| entry.template.clone())
+                .collect(),
+            ..Default::default()
+        })
+    }
+
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let entry = self
+        // A static resource wins over a template with the same URI.
+        if let Some(entry) = self
             .0
             .server
             .resources
             .iter()
             .find(|entry| entry.resource.uri == request.uri)
-            .ok_or_else(|| {
-                McpError::resource_not_found(format!("no resource at `{}`", request.uri), None)
+        {
+            return Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+                vec![entry.contents.clone()],
+            )));
+        }
+        for (template, pieces) in self
+            .0
+            .server
+            .resource_templates
+            .iter()
+            .zip(&self.0.templates)
+        {
+            let Some(vars) = crate::catalog::matches(pieces, &request.uri) else {
+                continue;
+            };
+            let text = (template.read)(vars).await.map_err(|_| {
+                tracing::warn!(kind = "resource_template", "resource template read failed");
+                McpError::internal_error("resource read failed", None)
             })?;
-        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-            vec![entry.contents.clone()],
-        )))
+            let contents = ResourceContents::TextResourceContents {
+                uri: request.uri,
+                mime_type: template.template.mime_type.clone(),
+                text,
+                meta: None,
+            };
+            return Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+                vec![contents],
+            )));
+        }
+        Err(McpError::resource_not_found(
+            format!("no resource at `{}`", request.uri),
+            None,
+        ))
     }
 
     async fn list_prompts(
@@ -883,15 +1064,29 @@ impl ServerHandler for Handler {
                 }
             }
             CompletionTarget::Resource(uri) => {
-                if !server
+                let served = server
                     .resources
                     .iter()
-                    .any(|entry| entry.resource.uri == *uri)
-                {
-                    return Err(McpError::invalid_params(
-                        format!("no resource at `{uri}`"),
-                        None,
-                    ));
+                    .any(|entry| entry.resource.uri == *uri);
+                if !served {
+                    // A template is completed by its own text, one variable at a time.
+                    let index = server
+                        .resource_templates
+                        .iter()
+                        .position(|entry| entry.template.uri_template == *uri);
+                    let declared = index
+                        .and_then(|index| self.0.templates.get(index))
+                        .is_some_and(|pieces| {
+                            pieces.iter().any(|piece| {
+                                matches!(piece, Piece::Var(name) if *name == request.argument.name)
+                            })
+                        });
+                    if !declared {
+                        return Err(McpError::invalid_params(
+                            format!("no resource at `{uri}`"),
+                            None,
+                        ));
+                    }
                 }
             }
         }

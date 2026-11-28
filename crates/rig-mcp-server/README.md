@@ -99,9 +99,40 @@ fn docs_server() -> McpServer {
   arguments the client passed, all strings keyed by name, and returns the messages. A
   call without a required argument gets an invalid-params error.
 
-Resource subscriptions, list-changed notifications, and resource templates (only fixed
-resources are served, so only their URIs complete) are not supported. Argument completion
-is opt-in, see below.
+Resource subscriptions and list-changed notifications are not supported. Resource
+templates are opt-in, see below. Argument completion is opt-in, see below.
+
+## Resource templates
+
+`resource_template(uri_template, name, description, mime_type, read)` offers a
+template, listed by `resources/templates/list`. Any URI that matches it is read with
+`read`, which gets the variables the URI matched and returns the text. Variables are
+written `{name}`: each matches one path segment (no literal `/`), and its value is
+percent-decoded (`%2F` reads as `/` inside the value). Only simple variables are
+supported, not the RFC 6570 operators such as `{+path}`. A URI whose value is not
+valid UTF-8 after decoding is not found.
+
+```rust
+use rig_mcp_server::{McpServer, TemplateVars};
+
+let server = McpServer::new("notes").resource_template(
+    "memo://{id}",
+    "memo",
+    "A memo, by its id.",
+    "text/plain",
+    |vars: TemplateVars| async move {
+        let id = vars.get("id").unwrap_or_default();
+        Ok::<_, std::io::Error>(format!("memo {id}"))
+    },
+);
+```
+
+A static resource with the same URI wins over a template. When two templates match a
+URI, the one registered first is read. A malformed template, or
+two with the same text, is refused when the server is served (`BuildError`). An error
+from `read` reaches the client as a fixed internal error. With a completer, the
+template's text is a `ref/resource` target and the argument is one of its variables.
+`resource_template_presented` takes a `Presentation` as well.
 
 ## Argument completion
 
@@ -293,7 +324,6 @@ mcp_echo_server`). CI runs both, plus MSRV and `cargo-deny`.
 
 ## Not supported
 
-resource templates (no template resources are served), resource subscriptions,
-list-changed notifications, sampling and
+resource subscriptions, list-changed notifications, sampling and
 elicitation; the SEP-2663 tasks extension
 (long calls run to completion, reporting progress); OAuth (bearer only).
