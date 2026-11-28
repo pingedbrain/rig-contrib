@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Repetitions: each evaluator's summary has `pass_at_k` (pass@k, Chen et al. 2021) and `pass_hat_k` (pass^k, tau-bench), with k the repetitions; `Report::pass_at_k(name, k)` and `Report::pass_hat_k(name, k)` take any k. Both are in the JSON and, with repetitions above 1, the Markdown table. Reports saved before this load with them unset (`null`). JUnit is unchanged.
+
 ## 0.47.5 (2026-11-28)
 
 - Examples: `evals` prints a one-line hint when every trial errored, which a provider rate limit (429) causes, and the README says to lower `concurrency` or run again later.
