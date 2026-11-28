@@ -28,7 +28,8 @@ const TOKEN_BUCKETS: [f64; 14] = [
 
 /// Records `gen_ai.client.operation.duration` for every span with a
 /// `gen_ai.operation.name` (Rig's `chat`, `execute_tool`, `invoke_agent`)
-/// and `gen_ai.client.token.usage` for the ones that report tokens. Cached
+/// and `gen_ai.client.token.usage` for the model calls that report tokens (not
+/// for `invoke_agent` or `execute_tool`, whose totals repeat the model calls'). Cached
 /// input and reasoning tokens go to `rig.token.usage`, by `rig.token.type`.
 ///
 /// Also derives tool and model-request metrics from the same spans:
@@ -190,6 +191,24 @@ impl Visit for Operation {
     }
 }
 
+/// Whether a `gen_ai.operation.name` is a model call: the operations rig-core
+/// emits for inference, embeddings and the other modalities. Token usage is
+/// recorded only for these. `invoke_agent` and `execute_tool` spans are not
+/// model calls.
+fn is_model_call(name: &str) -> bool {
+    matches!(
+        name,
+        "chat"
+            | "text_completion"
+            | "generate_content"
+            | "embeddings"
+            | "rerank"
+            | "transcription"
+            | "image_generation"
+            | "audio_generation"
+    )
+}
+
 /// The agent a span runs for: its own `gen_ai.agent.name`, or the nearest
 /// enclosing span that has one (a tool call inherits its agent this way).
 fn enclosing_agent<R>(span: &SpanRef<'_, R>) -> Option<String>
@@ -240,14 +259,18 @@ where
         let elapsed = started.elapsed().as_secs_f64();
         let attributes = operation.attributes();
         self.duration.record(elapsed, &attributes);
-        for (kind, count) in [
-            ("input", operation.input_tokens),
-            ("output", operation.output_tokens),
-        ] {
-            if let Some(count) = count {
-                let mut attributes = attributes.clone();
-                attributes.push(KeyValue::new("gen_ai.token.type", kind));
-                self.tokens.record(count, &attributes);
+        // Token usage only from model calls. An `invoke_agent` span that Rig
+        // creates carries the run's totals, which its chat spans already count.
+        if is_model_call(name) {
+            for (kind, count) in [
+                ("input", operation.input_tokens),
+                ("output", operation.output_tokens),
+            ] {
+                if let Some(count) = count {
+                    let mut attributes = attributes.clone();
+                    attributes.push(KeyValue::new("gen_ai.token.type", kind));
+                    self.tokens.record(count, &attributes);
+                }
             }
         }
         // Attributes: the agent, the tool, and the error type on a
