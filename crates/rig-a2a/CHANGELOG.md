@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added `A2aServer::extension(extension)`, which declares an A2A extension in the card's `capabilities.extensions`. The SDK refuses a request that does not activate a `required` extension, and the server echoes the activated extensions it declares in the `A2A-Extensions` response header. Unset, the card omits `extensions`.
 - Added `A2aServer::extended_card(card)`, the authenticated extended agent card. It is served only to callers with the bearer token, over `GetExtendedAgentCard` and `/rest/extendedAgentCard`, and the public card then advertises `capabilities.extendedAgentCard`. Without a `bearer_token` it stays off, with an error logged. Unset, nothing changes.
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
