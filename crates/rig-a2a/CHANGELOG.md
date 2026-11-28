@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Push notification configs are refused when the `id` is over 256 bytes or the `token` is over 4096 bytes. Before, a client could store any length. The caps are in the README's push section.
+
 ## 0.47.5 (2026-11-28)
 
 - Added `A2aServer::allowed_hosts`, an opt-in check on the `Host` header. A request, card included, whose host is not listed gets HTTP 403 before any agent work, which guards a local server without a bearer token against DNS rebinding. Unset, nothing changes.
