@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- `McpServer::ping_route()` (opt-in, off by default): the HTTP router also answers `GET /ping` with `{"status": "Healthy"}`, the health route AWS Bedrock AgentCore Runtime recommends for MCP servers. It takes no bearer token and no `Host` check; `/mcp` is unchanged.
+
 ## 0.47.5 (2026-11-28)
 
 - Docs: the settings table in the README lists `max_request_bytes` (4 MiB, HTTP 413, Streamable HTTP only).
