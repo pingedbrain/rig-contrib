@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use a2a::{
-    AgentCapabilities, AgentCard, AgentInterface, AgentSkill, HttpAuthSecurityScheme,
-    SecurityScheme, TRANSPORT_PROTOCOL_HTTP_JSON, TRANSPORT_PROTOCOL_JSONRPC,
+    AgentCapabilities, AgentCard, AgentExtension, AgentInterface, AgentSkill,
+    HttpAuthSecurityScheme, SecurityScheme, TRANSPORT_PROTOCOL_HTTP_JSON,
+    TRANSPORT_PROTOCOL_JSONRPC,
 };
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
@@ -14,7 +15,7 @@ use a2a_server::{
 };
 use axum::extract::{Request, State};
 use axum::http::uri::Authority;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rig_agent::Agent;
@@ -249,6 +250,25 @@ impl<S: TaskStore> A2aServer<S> {
         self
     }
 
+    /// Declare an A2A extension in the card's `capabilities.extensions`.
+    ///
+    /// A client activates an extension with the `A2A-Extensions` header. The
+    /// SDK refuses a request that does not activate an extension the card
+    /// marks `required`, with `ExtensionSupportRequiredError`. The server
+    /// echoes the activated extensions it declares in the response's
+    /// `A2A-Extensions` header. The agent run does not see the activation.
+    ///
+    /// Call it once per extension. Unset, the card omits `extensions`.
+    #[must_use]
+    pub fn extension(mut self, extension: AgentExtension) -> Self {
+        self.card
+            .capabilities
+            .extensions
+            .get_or_insert_with(Vec::new)
+            .push(extension);
+        self
+    }
+
     /// Accept push notification configs, so a client can ask the server to
     /// POST task updates to a webhook. Off by default.
     ///
@@ -410,6 +430,13 @@ impl<S: TaskStore> A2aServer<S> {
                 self.push.sender(),
             );
         }
+        let declared: Arc<[String]> = card
+            .capabilities
+            .extensions
+            .iter()
+            .flatten()
+            .map(|extension| extension.uri.clone())
+            .collect();
         let handler = Arc::new(handler);
         let v03_card = v03::card(
             &card,
@@ -437,7 +464,45 @@ impl<S: TaskStore> A2aServer<S> {
                 axum::routing::get(move || async move { axum::Json(v03_card) }),
             )
             .layer(axum::middleware::from_fn_with_state(host_guard, check_host))
+            .layer(axum::middleware::from_fn_with_state(
+                declared,
+                echo_extensions,
+            ))
     }
+}
+
+/// The header that carries activated extensions, in both directions.
+const EXTENSIONS_HEADER: HeaderName = HeaderName::from_static("a2a-extensions");
+
+/// Echoes, in the `A2A-Extensions` response header, the activated extensions
+/// the card declares. Passes every request through when none are declared.
+async fn echo_extensions(
+    State(declared): State<Arc<[String]>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if declared.is_empty() {
+        return next.run(request).await;
+    }
+    let mut activated: Vec<String> = request
+        .headers()
+        .get_all(EXTENSIONS_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|uri| declared.iter().any(|d| d.as_str() == *uri))
+        .map(str::to_owned)
+        .collect();
+    activated.sort_unstable();
+    activated.dedup();
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&activated.join(", "))
+        && !activated.is_empty()
+    {
+        response.headers_mut().insert(EXTENSIONS_HEADER, value);
+    }
+    response
 }
 
 /// Answers 403 when `Host` is not one of the allowed hosts, or passes every

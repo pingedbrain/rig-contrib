@@ -95,6 +95,9 @@ mod server;
 #[cfg(not(target_family = "wasm"))]
 mod v03;
 
+/// The A2A extension a card declares, for [`A2aServer::extension`].
+#[cfg(not(target_family = "wasm"))]
+pub use a2a::AgentExtension;
 #[cfg(not(target_family = "wasm"))]
 pub use client::{
     DEFAULT_TIMEOUT, FileContent, RemoteAgent, RemoteAgentBuilder, RemoteError, RemoteFile, Reply,
