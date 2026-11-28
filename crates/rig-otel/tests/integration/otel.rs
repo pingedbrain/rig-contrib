@@ -665,3 +665,55 @@ async fn a_span_without_cache_or_reasoning_tokens_records_none() {
         .collect();
     assert_eq!(token_points.len(), 2, "{sums:#?}");
 }
+
+/// Token usage is counted once per model call: the `gen_ai.client.token.usage`
+/// points are all `chat` points, and their input and output sums are the
+/// model's usage (80 and 7 for `run_agent`), not the run's totals repeated.
+fn assert_token_usage_counts_model_calls_once(captured: &Captured) {
+    let sums = histogram_sums(captured);
+    let tokens: Vec<_> = sums
+        .iter()
+        .filter(|(metric, _, _)| metric == "gen_ai.client.token.usage")
+        .collect();
+    assert!(!tokens.is_empty(), "{sums:#?}");
+    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
+    assert!(
+        tokens.iter().all(|(_, attrs, _)| attrs.contains(&chat)),
+        "{sums:#?}"
+    );
+    let total = |token_type: &str| -> u64 {
+        tokens
+            .iter()
+            .filter(|(_, attrs, _)| {
+                attrs.contains(&("gen_ai.token.type".to_owned(), token_type.to_owned()))
+            })
+            .map(|(_, _, sum)| *sum)
+            .sum()
+    };
+    assert_eq!((total("input"), total("output")), (80, 7), "{sums:#?}");
+}
+
+#[tokio::test]
+async fn token_usage_without_an_agent_span_counts_each_model_call_once() {
+    // No span is enabled around the run, so Rig creates the invoke_agent span
+    // and records the run's totals on it. Those totals are not counted again.
+    let captured = capture(run_agent).await;
+    assert!(
+        captured
+            .spans
+            .iter()
+            .any(|span| operation(span).as_deref() == Some("invoke_agent")),
+        "the run has an invoke_agent span"
+    );
+    assert_token_usage_counts_model_calls_once(&captured);
+}
+
+#[tokio::test]
+async fn token_usage_with_an_agent_span_counts_each_model_call_once() {
+    let captured = capture(|| async {
+        let span = rig_otel::agent_span("calculator");
+        run_agent().instrument(span).await;
+    })
+    .await;
+    assert_token_usage_counts_model_calls_once(&captured);
+}
