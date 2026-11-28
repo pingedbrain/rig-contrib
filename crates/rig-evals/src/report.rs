@@ -445,9 +445,9 @@ impl Report {
         // pass@k and pass^k only say something beyond the pass rate with repetitions.
         let multi = self.repetitions > 1;
         if multi {
-            md.push_str("| Evaluator | Pass rate | pass@k | pass^k | Threshold | Mean | Passed | Result |\n|---|---|---|---|---|---|---|---|\n");
+            md.push_str("| Evaluator | Pass rate | pass@k | pass^k | Min pass rate | Mean | Passed | Result |\n|---|---|---|---|---|---|---|---|\n");
         } else {
-            md.push_str("| Evaluator | Pass rate | Threshold | Mean | Passed | Result |\n|---|---|---|---|---|---|\n");
+            md.push_str("| Evaluator | Pass rate | Min pass rate | Mean | Passed | Result |\n|---|---|---|---|---|---|\n");
         }
         for (summary, threshold) in self.summary.iter().zip(&self.thresholds) {
             let applicable = summary.count > 0;

@@ -62,7 +62,7 @@ async fn mixed_outcomes_give_exact_pass_at_k_and_pass_hat_k() {
     let markdown = report.to_markdown();
     assert!(
         markdown.contains(
-            "| Evaluator | Pass rate | pass@k | pass^k | Threshold | Mean | Passed | Result |"
+            "| Evaluator | Pass rate | pass@k | pass^k | Min pass rate | Mean | Passed | Result |"
         ),
         "{markdown}"
     );
@@ -91,6 +91,6 @@ async fn one_repetition_gives_the_pass_rate() {
     assert!(
         report
             .to_markdown()
-            .contains("| Evaluator | Pass rate | Threshold |")
+            .contains("| Evaluator | Pass rate | Min pass rate |")
     );
 }

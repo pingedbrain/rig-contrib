@@ -3,8 +3,18 @@
 //! Listens on `PORT` (default 8080), the port AgentCore sends to. Without
 //! AWS, a scripted model answers each invocation with the next numbered
 //! reply, never running out, and logs how many messages each request carries, so a
-//! session's history shows up as it grows. Set `OPENROUTER_MODEL` and
-//! `OPENROUTER_API_KEY` to answer with an OpenRouter model instead.
+//! session's history shows up as it grows. Set `RIG_MODEL` to answer with a
+//! live model instead:
+//!
+//! - `RIG_MODEL=opencode-go/<model>` runs on OpenCode Go, with the key in
+//!   `OPENCODE_GO_API_KEY`.
+//! - `RIG_MODEL=<id>` runs on OpenRouter, with the key in `OPENROUTER_API_KEY`.
+//!   `OPENROUTER_MODEL` is read when `RIG_MODEL` is unset.
+//!
+//! ```sh
+//! RIG_MODEL=opencode-go/glm-5.3 OPENCODE_GO_API_KEY=... PORT=3200 \
+//!     cargo run -p rig-agentcore --example serve
+//! ```
 //!
 //! ```sh
 //! PORT=3200 cargo run -p rig-agentcore --example serve
@@ -41,8 +51,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rig_agent::AgentBuilder;
 use rig_agentcore::AgentCoreApp;
+use rig_core::DynModel;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Model, Opening, Transport};
+use rig_core::operation::Completion;
+use rig_core::providers::{opencode, openrouter};
 use rig_core::test_utils::{MockCompletionModel, MockFrame, MockScript, MockStreamEvent, MockTurn};
 use rig_core::wire::Mode;
 use rig_otel::Telemetry;
@@ -92,23 +105,38 @@ fn telemetry() -> anyhow::Result<Option<Telemetry>> {
     Ok(Some(rig_otel::init()?))
 }
 
+/// A live model from `RIG_MODEL` (or `OPENROUTER_MODEL`), with a label for the
+/// log line. `None` when neither is set.
+fn live_model() -> anyhow::Result<Option<(DynModel<Completion>, String)>> {
+    let Ok(id) = std::env::var("RIG_MODEL").or_else(|_| std::env::var("OPENROUTER_MODEL")) else {
+        return Ok(None);
+    };
+    if let Some(model) = id.strip_prefix("opencode-go/") {
+        let key = std::env::var("OPENCODE_GO_API_KEY")?;
+        let label = format!("OpenCode Go {model}");
+        return Ok(Some((
+            opencode::go_new(key).completion(model).into(),
+            label,
+        )));
+    }
+    let client = openrouter::from_env()?;
+    Ok(Some((client.chat(&id).into(), format!("OpenRouter {id}"))))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _telemetry = telemetry()?;
-    let openrouter = std::env::var("OPENROUTER_MODEL").ok();
-    let key = std::env::var("OPENROUTER_API_KEY").ok();
 
-    match (openrouter, key) {
-        (Some(model), Some(_)) => {
-            println!("model: OpenRouter {model}");
-            let model = rig_core::providers::openrouter::from_env()?.chat(&model);
+    match live_model()? {
+        Some((model, label)) => {
+            println!("model: {label}");
             let agent = AgentBuilder::new(model)
                 .name("Rig AgentCore helper")
                 .preamble(PREAMBLE)
                 .build();
             AgentCoreApp::new(agent).serve().await?;
         }
-        _ => {
+        None => {
             println!("model: scripted (endless)");
             let agent = AgentBuilder::new(scripted_model())
                 .name("Rig AgentCore helper")
