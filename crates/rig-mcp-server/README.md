@@ -167,6 +167,26 @@ Every call to an agent spends model tokens, so a server bounds them:
 Each agent call runs in an `mcp.agent_call` tracing span (with `mcp.session_id`); Rig's
 spans for the model calls and tools nest under it.
 
+## On AgentCore
+
+AWS Bedrock AgentCore Runtime runs an MCP server as an ARM64 container on `0.0.0.0:8000`,
+serving `/mcp`. It recommends a `GET /ping` health route, which AgentCore uses to decide
+whether the session is alive. Call `ping_route()` to serve it:
+
+```rust
+use rig_mcp_server::{BuildError, McpServer};
+
+fn app(server: McpServer, token: &str) -> Result<rig_mcp_server::axum::Router, BuildError> {
+    server.bearer_token(token).ping_route().into_router()
+}
+```
+
+`/ping` answers `{"status": "Healthy"}` with HTTP 200 and takes no bearer token. It is off by
+default, so a router that already has its own `/ping` does not clash with it. Set the public
+host name with `allowed_hosts` as usual; `/mcp` still checks `Host`. `/ping` answers any
+`Host` by design: it reveals only that the server is up. With `ping_route` on, merging a
+router that has its own `/ping` panics (a duplicate axum route).
+
 ## Tracing
 
 With the `otel` feature (through [`rig-otel`](https://crates.io/crates/rig-otel), no exporters of its own), a
