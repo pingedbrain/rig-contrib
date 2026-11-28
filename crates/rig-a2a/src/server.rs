@@ -448,7 +448,7 @@ impl<S: TaskStore> A2aServer<S> {
         let calls = axum::Router::new()
             .nest(JSONRPC_PATH, jsonrpc_router(Arc::clone(&handler)))
             .nest(REST_PATH, rest_router(Arc::clone(&handler)))
-            .nest(V03_PATH, v03::router(handler))
+            .nest(V03_PATH, v03::router(handler, Arc::clone(&declared)))
             .route_layer(auth)
             // At the body itself, so it holds whichever way a handler reads it.
             .layer(tower_http::limit::RequestBodyLimitLayer::new(
@@ -471,8 +471,32 @@ impl<S: TaskStore> A2aServer<S> {
     }
 }
 
-/// The header that carries activated extensions, in both directions.
-const EXTENSIONS_HEADER: HeaderName = HeaderName::from_static("a2a-extensions");
+/// The header that carries activated extensions on the v1.0 surface, in both directions.
+pub(crate) const EXTENSIONS_HEADER: HeaderName = HeaderName::from_static("a2a-extensions");
+
+/// The header that carries activated extensions on the v0.3 surface, in both directions.
+pub(crate) const V03_EXTENSIONS_HEADER: HeaderName = HeaderName::from_static("x-a2a-extensions");
+
+/// The URIs in `name` that a request activates and the card declares, sorted and
+/// without repeats. The header may hold several values, each comma-separated.
+pub(crate) fn activated_extensions(
+    headers: &axum::http::HeaderMap,
+    name: &HeaderName,
+    declared: &[String],
+) -> Vec<String> {
+    let mut activated: Vec<String> = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|uri| declared.iter().any(|d| d.as_str() == *uri))
+        .map(str::to_owned)
+        .collect();
+    activated.sort_unstable();
+    activated.dedup();
+    activated
+}
 
 /// Echoes, in the `A2A-Extensions` response header, the activated extensions
 /// the card declares. Passes every request through when none are declared.
@@ -484,18 +508,7 @@ async fn echo_extensions(
     if declared.is_empty() {
         return next.run(request).await;
     }
-    let mut activated: Vec<String> = request
-        .headers()
-        .get_all(EXTENSIONS_HEADER)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|uri| declared.iter().any(|d| d.as_str() == *uri))
-        .map(str::to_owned)
-        .collect();
-    activated.sort_unstable();
-    activated.dedup();
+    let activated = activated_extensions(request.headers(), &EXTENSIONS_HEADER, &declared);
     let mut response = next.run(request).await;
     if let Ok(value) = HeaderValue::from_str(&activated.join(", "))
         && !activated.is_empty()

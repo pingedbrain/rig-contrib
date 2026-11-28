@@ -356,9 +356,13 @@ repeated. The server echoes the activated extensions it declares in the response
 a request that does not activate it gets `ExtensionSupportRequiredError`. The agent run
 does not see which extensions a request activated.
 
-The v0.3 surface does not list extensions. The SDK's required check reads only the
-v1 header, so a `required` extension also refuses v0.3 calls. Declare `required` only
-for peers that send `A2A-Extensions`.
+The v0.3 surface follows the v0.3 spec. Its card lists the declared extensions under
+`capabilities.extensions`. A v0.3 client activates an extension with the
+`X-A2A-Extensions` header, and the server echoes the activated extensions in that
+response header. A `required` extension admits v0.3 calls that send the header.
+A v0.3 call without it is refused, so declare `required` only for peers that send
+`X-A2A-Extensions`. The rig-a2a interop client (`interop/strands_client.py`) does not
+send it. Whether Strands Agents 1.x sends it is unknown; it was not checked.
 
 ## Examples
 
