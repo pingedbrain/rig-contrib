@@ -234,6 +234,53 @@ async fn cancel_ends_a_running_task() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn cancel_leaves_a_finished_task_alone() -> anyhow::Result<()> {
+    let model = MockCompletionModel::from_stream_turns([reply(&["Done"])]);
+    let agent = AgentBuilder::new(model)
+        .name("echo")
+        .default_max_turns(1)
+        .build();
+    let client = connect(&serve(agent).await?, TRANSPORT_PROTOCOL_JSONRPC).await?;
+
+    let SendMessageResponse::Task(finished) = client.send_message(&request("Hi", None)).await?
+    else {
+        anyhow::bail!("a message starts a task");
+    };
+    ensure!(
+        finished.status.state == TaskState::Completed,
+        "{finished:?}"
+    );
+
+    let cancel = |id: &str| CancelTaskRequest {
+        id: id.to_owned(),
+        metadata: None,
+        tenant: None,
+    };
+    let error = client
+        .cancel_task(&cancel(&finished.id))
+        .await
+        .err()
+        .context("a finished task is not cancelable")?;
+    ensure!(error.code == error_code::TASK_NOT_CANCELABLE, "{error:?}");
+    let task = client
+        .get_task(&GetTaskRequest {
+            id: finished.id.clone(),
+            history_length: None,
+            tenant: None,
+        })
+        .await?;
+    ensure!(task.status.state == TaskState::Completed, "{task:?}");
+
+    let error = client
+        .cancel_task(&cancel("no-such-task"))
+        .await
+        .err()
+        .context("an unknown task is not found")?;
+    ensure!(error.code == error_code::TASK_NOT_FOUND, "{error:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn parts_the_agent_cannot_read_are_refused() -> anyhow::Result<()> {
     let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns(Vec::<
         Vec<MockStreamEvent>,
