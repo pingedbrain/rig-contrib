@@ -102,6 +102,40 @@ fn docs_server() -> McpServer {
 Resource templates, resource subscriptions, list-changed notifications and completion
 for prompt arguments are not supported; their capabilities are not advertised.
 
+## Titles and icons
+
+The server, and each tool, resource and prompt, can carry a human-readable **title** and
+**icons** (MCP 2025-11-25). They are opt-in: nothing is sent unless you set it.
+
+```rust
+use rig_mcp_server::{McpServer, Presentation};
+use rig_mcp_server::rmcp::model::Icon;
+
+fn docs_server() -> McpServer {
+    McpServer::new("docs")
+        .title("Docs")
+        .icon(Icon::new("https://example.com/docs.png"))
+        .resource_presented(
+            "docs://style",
+            "style",
+            "text/markdown",
+            "Use short sentences.",
+            Presentation::new()
+                .title("Style guide")
+                .icon(Icon::new("data:image/png;base64,iVBORw0KGgo=")),
+        )
+}
+```
+
+- `title(..)` and `icon(..)` on the server set them in `initialize`; call `icon` once per icon.
+- `tool_presented`, `dynamic_tool_presented`, `resource_presented` and `prompt_presented`
+  take a `Presentation` (a title and icons) after the arguments their plain form takes.
+  `tool`, `resource` and `prompt` are the same with nothing set.
+- An icon `src` must be an `http://` or `https://` URL or a `data:` URI. Serving fails
+  with `BuildError::InvalidIcon` otherwise.
+
+Binary resources do not take a title or icons yet.
+
 ## Transports
 
 ```rust
