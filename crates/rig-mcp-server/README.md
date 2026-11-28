@@ -183,7 +183,9 @@ fn app(server: McpServer, token: &str) -> Result<rig_mcp_server::axum::Router, B
 
 `/ping` answers `{"status": "Healthy"}` with HTTP 200 and takes no bearer token. It is off by
 default, so a router that already has its own `/ping` does not clash with it. Set the public
-host name with `allowed_hosts` as usual; `/mcp` still checks `Host`.
+host name with `allowed_hosts` as usual; `/mcp` still checks `Host`. `/ping` answers any
+`Host` by design: it reveals only that the server is up. With `ping_route` on, merging a
+router that has its own `/ping` panics (a duplicate axum route).
 
 ## Tracing
 

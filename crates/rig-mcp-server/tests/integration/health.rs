@@ -3,6 +3,7 @@
 
 use anyhow::ensure;
 use reqwest::StatusCode;
+use reqwest::header::HOST;
 use rig_mcp_server::McpServer;
 
 /// Binds first, then serves the router at the bound address.
@@ -51,5 +52,24 @@ async fn mcp_keeps_its_bearer_guard_with_ping_on() -> anyhow::Result<()> {
         "{}",
         response.status()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ping_answers_any_host_while_mcp_still_checks_it() -> anyhow::Result<()> {
+    let address = serve(McpServer::new("test").ping_route()).await?;
+    let ping = reqwest::Client::new()
+        .get(format!("http://{address}/ping"))
+        .header(HOST, "not-allowed.example")
+        .send()
+        .await?;
+    ensure!(ping.status() == StatusCode::OK, "{}", ping.status());
+    let mcp = reqwest::Client::new()
+        .post(format!("http://{address}/mcp"))
+        .header(HOST, "not-allowed.example")
+        .header("accept", "application/json, text/event-stream")
+        .send()
+        .await?;
+    ensure!(mcp.status() == StatusCode::FORBIDDEN, "{}", mcp.status());
     Ok(())
 }
