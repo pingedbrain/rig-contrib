@@ -244,6 +244,11 @@ impl<S: TaskStore> A2aServer<S> {
     /// card is never served unauthenticated.
     ///
     /// The v0.3 surface has no extended card.
+    ///
+    /// The extended card is not exempt from [`extension`](Self::extension):
+    /// a `required` extension must be activated to read it, even with the
+    /// token. The SDK checks it on every method, and the card method cannot
+    /// be told apart without reading the JSON-RPC body.
     #[must_use]
     pub fn extended_card(mut self, card: AgentCard) -> Self {
         self.extended_card = Some(card);
@@ -445,29 +450,35 @@ impl<S: TaskStore> A2aServer<S> {
         );
         let expected: Option<Arc<str>> = self.bearer.map(|token| format!("Bearer {token}").into());
         let auth = axum::middleware::from_fn_with_state(expected, guard);
+        // The echo sits inside the guard, so a 401 from it is never echoed.
         let calls = axum::Router::new()
             .nest(JSONRPC_PATH, jsonrpc_router(Arc::clone(&handler)))
             .nest(REST_PATH, rest_router(Arc::clone(&handler)))
             .nest(V03_PATH, v03::router(handler, Arc::clone(&declared)))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&declared),
+                echo_extensions,
+            ))
             .route_layer(auth)
             // At the body itself, so it holds whichever way a handler reads it.
             .layer(tower_http::limit::RequestBodyLimitLayer::new(
                 self.max_request_bytes,
             ));
         // The cards are routed after the guard, so discovery needs no token.
-        let host_guard = self.allowed_hosts.map(Arc::new);
-        // Outermost, so a refused request never reaches an agent or a card.
-        calls
-            .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))))
+        let cards = agent_card_router(Arc::new(StaticAgentCard::new(card)))
             .route(
                 &format!("{V03_PATH}{}", a2a_server::WELL_KNOWN_AGENT_CARD_PATH),
                 axum::routing::get(move || async move { axum::Json(v03_card) }),
             )
-            .layer(axum::middleware::from_fn_with_state(host_guard, check_host))
             .layer(axum::middleware::from_fn_with_state(
                 declared,
                 echo_extensions,
-            ))
+            ));
+        // Outermost, so a refused request never reaches an agent or a card.
+        let host_guard = self.allowed_hosts.map(Arc::new);
+        calls
+            .merge(cards)
+            .layer(axum::middleware::from_fn_with_state(host_guard, check_host))
     }
 }
 
@@ -500,6 +511,8 @@ pub(crate) fn activated_extensions(
 
 /// Echoes, in the `A2A-Extensions` response header, the activated extensions
 /// the card declares. Passes every request through when none are declared.
+/// Placed inside the bearer guard and the body limit, so a refusal by either
+/// carries no echo.
 async fn echo_extensions(
     State(declared): State<Arc<[String]>>,
     request: Request,
