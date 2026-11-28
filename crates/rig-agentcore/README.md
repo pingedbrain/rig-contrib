@@ -10,6 +10,7 @@ AgentCore runs an agent as an ARM64 container serving its HTTP protocol contract
 |---|---|
 | `POST /invocations` | Takes `{"prompt": "..."}`. Answers `{"response": "...", "status": "success"}`, or server-sent events (`{"text"}` as the model writes, then `{"response"}`) when the caller accepts `text/event-stream`. |
 | `GET /ping` | `{"status": "Healthy"}`, or `"HealthyBusy"` while work is open, with `time_of_last_update`. |
+| `GET /ws` | WebSocket. Each text message takes the `/invocations` body, and the reply comes back as frames. See [WebSocket (/ws)](#websocket-ws). |
 
 ```rust
 use rig_agent::Agent;
@@ -123,6 +124,42 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
   on the agent. The agent's setting is ignored when it is served through `AgentCoreApp`, so to
   record content, call `.record_content(true)` on the app. This is planned to change in 0.48
   (PR #42), so that an app setting left unset keeps the agent's.
+
+## WebSocket (/ws)
+
+AgentCore's HTTP protocol contract also defines a WebSocket endpoint, `/ws`, on the same
+port. `AgentCoreApp` serves it next to `/invocations`; no setting turns it on.
+
+- The client upgrades `GET /ws`, sending the session header
+  (`X-Amzn-Bedrock-AgentCore-Runtime-Session-Id`) when it has one.
+- Each text message is a JSON object with a `prompt`, as the `/invocations` body is. A
+  `session_id` field names the session when the upgrade named none.
+- The replies are frames with the events `/invocations` streams: `{"text", "session_id",
+  "message_type": "agent_text"}` as the model writes, then `{"response", "session_id",
+  "message_type": "agent_response"}`. A message that cannot be used gets
+  `{"error", "status": "error", "message_type": "error"}`; the connection stays open.
+- A connection runs one message at a time: the next message is read after the run ends.
+  A run refused by `max_concurrent_tasks` gets an error frame.
+- A message over `max_request_bytes` is refused with an error frame, then the connection
+  closes. Binary messages and plain text that is not a JSON object get an error frame.
+- Session history, `record_content`, `max_run_duration` and the trace span apply to each
+  message, as they do to `/invocations`.
+
+```rust
+use rig_agent::Agent;
+use rig_agentcore::AgentCoreApp;
+
+async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
+    // `/ws` is served by the same router as `/invocations` and `/ping`.
+    AgentCoreApp::new(agent).serve().await?;
+    Ok(())
+}
+```
+
+The AWS page for this contract does not give close codes, ping and pong handling, or a size
+limit for `/ws` messages. The socket's defaults apply: pings are answered by the socket, and
+a close frame ends the connection. Plain text prompts are not accepted, so an invalid message
+gets an error frame instead of being read as a prompt.
 
 ## Verified on AWS
 

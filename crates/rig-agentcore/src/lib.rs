@@ -3,7 +3,8 @@
 //!
 //! AgentCore runs an agent as an ARM64 container that serves its HTTP
 //! protocol contract on port 8080: `POST /invocations` with a JSON body,
-//! answered with JSON or server-sent events, and `GET /ping`. Each runtime
+//! answered with JSON or server-sent events, `GET /ping`, and the WebSocket
+//! `/ws`, where each text message is one JSON prompt. Each runtime
 //! session (the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header) is one
 //! conversation. [`AgentCoreApp`] serves that contract for a Rig agent:
 //!
@@ -54,6 +55,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, Sse};
@@ -350,7 +352,8 @@ impl AgentCoreApp {
         }
     }
 
-    /// The contract's routes, `/invocations` and `/ping`, as an Axum router.
+    /// The contract's routes, `/invocations`, `/ping` and the WebSocket `/ws`,
+    /// as an Axum router.
     pub fn router(self) -> axum::Router {
         let limit = self.inner.max_request_bytes;
         axum::Router::new()
@@ -359,6 +362,7 @@ impl AgentCoreApp {
                 post(invoke).layer(DefaultBodyLimit::max(limit)),
             )
             .route("/ping", get(ping))
+            .route("/ws", get(socket))
             .with_state(self)
     }
 
@@ -435,28 +439,62 @@ async fn invoke(
             );
         }
     };
-    // Held until the run ends, however it ends. Checked before the session is
-    // loaded, so a refused invocation never touches the agent or the history.
-    let slot = match &app.inner.slots {
-        None => None,
-        Some(slots) => match Arc::clone(slots).try_acquire_owned() {
-            Ok(slot) => Some(slot),
-            Err(_) => {
-                return error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "the agent is busy; try again shortly",
-                );
-            }
-        },
+    let streams = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/event-stream"));
+    let session = session_header(&headers).unwrap_or_else(local_id);
+    let Some(run) = start_run(&app, &headers, session, invocation.prompt) else {
+        return error(StatusCode::TOO_MANY_REQUESTS, BUSY);
     };
-    // Open for the whole run, however it ends. Opened after the slot, so a
-    // refused invocation does not flip the status.
-    let busy = app.track_task();
-    let session = headers
+    if streams {
+        stream(app, run)
+    } else {
+        let span = run.span.clone();
+        whole(app, run.session, run.prompt, run.slot, run.busy)
+            .instrument(span)
+            .await
+    }
+}
+
+const BUSY: &str = "the agent is busy; try again shortly";
+
+/// The session the caller names in the session header, when it names one.
+fn session_header(headers: &HeaderMap) -> Option<String> {
+    headers
         .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
-        .map_or_else(local_id, str::to_owned);
+        .map(str::to_owned)
+}
+
+/// A run the app has accepted: its session and prompt, its span, and the slot
+/// and busy guard that count it against the app's limits and `/ping`.
+struct Run {
+    session: String,
+    prompt: String,
+    span: tracing::Span,
+    slot: Option<OwnedSemaphorePermit>,
+    busy: BusyGuard,
+}
+
+/// Start a run, or `None` when the app is at its concurrency cap. Checked
+/// before the session is loaded, so a refused run never touches the agent or
+/// the history.
+fn start_run(
+    app: &AgentCoreApp,
+    headers: &HeaderMap,
+    session: String,
+    prompt: String,
+) -> Option<Run> {
+    // Held until the run ends, however it ends.
+    let slot = match &app.inner.slots {
+        None => None,
+        Some(slots) => Some(Arc::clone(slots).try_acquire_owned().ok()?),
+    };
+    // Open for the whole run, however it ends. Opened after the slot, so a
+    // refused run does not flip the status.
+    let busy = app.track_task();
     // The invocation is the agent run AgentCore Evaluations looks for: an
     // `invoke_agent` span (Rig adopts it as the run's span, so it makes none
     // of its own), with the prompt and the answer when content is recorded.
@@ -474,26 +512,18 @@ async fn invoke(
         agentcore.invocation.agent_response = tracing::field::Empty,
     );
     if app.inner.record_content {
-        span.record("gen_ai.task.input", invocation.prompt.as_str());
-        span.record(
-            "agentcore.invocation.user_prompt",
-            invocation.prompt.as_str(),
-        );
+        span.record("gen_ai.task.input", prompt.as_str());
+        span.record("agentcore.invocation.user_prompt", prompt.as_str());
     }
     // Without an OpenTelemetry layer there is nothing to continue: fine.
-    let _ = rig_otel::set_session(&span, session.clone(), Some(rig_otel::extract(&headers)));
-
-    let streams = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/event-stream"));
-    if streams {
-        stream(app, session, invocation.prompt, span, slot, busy)
-    } else {
-        whole(app, session, invocation.prompt, slot, busy)
-            .instrument(span)
-            .await
-    }
+    let _ = rig_otel::set_session(&span, session.clone(), Some(rig_otel::extract(headers)));
+    Some(Run {
+        session,
+        prompt,
+        span,
+        slot,
+        busy,
+    })
 }
 
 /// The session's conversation as a request sends it: the newest messages
@@ -633,16 +663,29 @@ async fn save(inner: &Inner, session: &str, messages: Vec<Message>) {
     }
 }
 
-/// Stream the reply as server-sent events: `{"text": ...}` as the model
-/// writes, then `{"response": ...}` with the whole answer, or `{"error": ...}`.
-fn stream(
-    app: AgentCoreApp,
-    session: String,
-    prompt: String,
-    span: tracing::Span,
-    slot: Option<OwnedSemaphorePermit>,
-    busy: BusyGuard,
-) -> Response {
+/// Stream the reply as server-sent events, one JSON object per event.
+fn stream(app: AgentCoreApp, run: Run) -> Response {
+    let body = futures::stream::unfold(events(app, run), |mut receiver| async move {
+        let data = receiver.recv().await?;
+        Some((
+            Ok::<_, Infallible>(Event::default().data(data.to_string())),
+            receiver,
+        ))
+    });
+    Sse::new(body).into_response()
+}
+
+/// The run's events as JSON objects: `{"text": ...}` as the model writes, then
+/// `{"response": ...}` with the whole answer, or `{"error": ...}`. The run goes
+/// on in a spawned task; the receiver ends when it does.
+fn events(app: AgentCoreApp, run: Run) -> mpsc::UnboundedReceiver<serde_json::Value> {
+    let Run {
+        session,
+        prompt,
+        span,
+        slot,
+        busy,
+    } = run;
     let (sender, receiver) = mpsc::unbounded_channel::<serde_json::Value>();
     tokio::spawn(
         async move {
@@ -704,14 +747,126 @@ fn stream(
         }
         .instrument(span),
     );
-    let events = futures::stream::unfold(receiver, |mut receiver| async move {
-        let data = receiver.recv().await?;
-        Some((
-            Ok::<_, Infallible>(Event::default().data(data.to_string())),
-            receiver,
-        ))
-    });
-    Sse::new(events).into_response()
+    receiver
+}
+
+/// A text message on `/ws`: the `/invocations` body, with the session it
+/// names when the upgrade request named none.
+#[derive(Deserialize)]
+struct WsRequest {
+    prompt: String,
+    session_id: Option<String>,
+}
+
+/// `GET /ws`: a WebSocket where each text message is one `/invocations` body
+/// and the answer comes back as frames carrying the same events as the
+/// server-sent ones, plus `session_id` and `message_type`. Each message is
+/// limited to `max_request_bytes`.
+async fn socket(
+    State(app): State<AgentCoreApp>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let limit = app.inner.max_request_bytes;
+    let named = session_header(&headers);
+    upgrade
+        .max_message_size(limit)
+        .on_upgrade(move |socket| converse(app, headers, named, socket))
+}
+
+/// One connection. Messages are read in order and a run ends before the next
+/// message is read, so a connection has at most one run in flight. A message
+/// that cannot be used gets an error frame, and the connection stays open.
+async fn converse(
+    app: AgentCoreApp,
+    headers: HeaderMap,
+    named: Option<String>,
+    mut socket: WebSocket,
+) {
+    let limit = app.inner.max_request_bytes;
+    // The session for messages that name none, when the upgrade named none.
+    let fallback = local_id();
+    while let Some(incoming) = socket.recv().await {
+        let text = match incoming {
+            Ok(WsMessage::Text(text)) => text,
+            Ok(WsMessage::Close(_)) => break,
+            // Ping and pong are answered by the socket itself.
+            Ok(WsMessage::Ping(_) | WsMessage::Pong(_)) => continue,
+            Ok(WsMessage::Binary(_)) => {
+                let frame = error_frame(BINARY);
+                if !send(&mut socket, frame).await {
+                    break;
+                }
+                continue;
+            }
+            // Over the message limit, or a broken frame: say why, then close.
+            Err(_) => {
+                let frame = error_frame(&format!(
+                    "the message could not be read; a message is limited to {limit} bytes"
+                ));
+                let _ = send(&mut socket, frame).await;
+                break;
+            }
+        };
+        let request = match serde_json::from_str::<WsRequest>(text.as_str()) {
+            Ok(request) => request,
+            Err(_) => {
+                if !send(&mut socket, error_frame(BAD_MESSAGE)).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        let session = named
+            .clone()
+            .or_else(|| request.session_id.filter(|id| !id.is_empty()))
+            .unwrap_or_else(|| fallback.clone());
+        let Some(run) = start_run(&app, &headers, session.clone(), request.prompt) else {
+            if !send(&mut socket, error_frame(BUSY)).await {
+                break;
+            }
+            continue;
+        };
+        let mut events = events(app.clone(), run);
+        while let Some(event) = events.recv().await {
+            if !send(&mut socket, frame(&event, &session)).await {
+                return;
+            }
+        }
+    }
+}
+
+const BINARY: &str = "binary messages are not supported; send a text message holding a JSON object";
+const BAD_MESSAGE: &str = "the message must be a JSON object with a \"prompt\" string";
+
+/// Send one JSON frame. False when the client has gone.
+async fn send(socket: &mut WebSocket, frame: serde_json::Value) -> bool {
+    socket
+        .send(WsMessage::Text(frame.to_string().into()))
+        .await
+        .is_ok()
+}
+
+/// An event from [`events`] as a frame: the same object, with the session and
+/// the kind of message it is.
+fn frame(event: &serde_json::Value, session: &str) -> serde_json::Value {
+    let kind = if event.get("error").is_some() {
+        "error"
+    } else if event.get("response").is_some() {
+        "agent_response"
+    } else {
+        "agent_text"
+    };
+    let mut frame = event.clone();
+    if let Some(object) = frame.as_object_mut() {
+        object.insert("session_id".to_owned(), json!(session));
+        object.insert("message_type".to_owned(), json!(kind));
+    }
+    frame
+}
+
+fn error_frame(message: &str) -> serde_json::Value {
+    json!({"error": message, "status": "error", "message_type": "error"})
 }
 
 /// What a log line says about a failure. A provider's error text can echo the
