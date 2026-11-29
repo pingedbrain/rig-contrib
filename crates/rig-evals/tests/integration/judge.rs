@@ -371,7 +371,7 @@ async fn the_report_shows_the_pass_cutoff_of_judges_only() {
         "{markdown}"
     );
     assert!(
-        markdown.contains("| goal_success | 0% | 100% | 0.70 | 0.60 |"),
+        markdown.contains("| goal_success | 0% | 100% | 0.7 | 0.60 |"),
         "{markdown}"
     );
     assert!(
@@ -392,4 +392,67 @@ async fn the_report_shows_the_pass_cutoff_of_judges_only() {
         .await
         .expect("a report");
     assert!(!plain.to_markdown().contains("Pass cutoff"));
+}
+
+/// A judge renamed with `named` keeps its cutoff on the report path.
+#[tokio::test]
+async fn a_renamed_judge_reports_its_cutoff() {
+    let model = MockCompletionModel::from_turns([MockTurn::text(
+        r#"{"score": 0.6, "reasoning": "Enough."}"#,
+    )]);
+    let renamed = LlmJudge::new(AgentBuilder::new(model).build(), "Is it polite?")
+        .threshold(0.4)
+        .named("renamed");
+    let report = Experiment::new("renamed")
+        .dataset(std::iter::once(case()).collect::<Dataset>())
+        .target(target_fn(|_case: Case| async {
+            Ok::<_, TargetError>("Paris")
+        }))
+        .evaluator(renamed)
+        .run()
+        .await
+        .expect("a report");
+
+    assert_eq!(
+        report.summary.first().and_then(|s| s.pass_cutoff),
+        Some(0.4)
+    );
+    assert!(
+        report
+            .to_markdown()
+            .contains("| renamed | 100% | 100% | 0.4 |"),
+        "{}",
+        report.to_markdown()
+    );
+}
+
+/// A report saved before `pass_cutoff` existed loads with none.
+#[tokio::test]
+async fn a_report_saved_before_the_cutoff_loads_without_one() {
+    let model = MockCompletionModel::from_turns([MockTurn::text(
+        r#"{"score": 0.9, "reasoning": "Fine."}"#,
+    )]);
+    let report = Experiment::new("old")
+        .dataset(std::iter::once(case()).collect::<Dataset>())
+        .target(target_fn(|_case: Case| async {
+            Ok::<_, TargetError>("Paris")
+        }))
+        .evaluator(LlmJudge::new(
+            AgentBuilder::new(model).build(),
+            "Is it right?",
+        ))
+        .run()
+        .await
+        .expect("a report");
+
+    // The summary as 0.47.6 wrote it: no `pass_cutoff` key.
+    let mut saved = serde_json::to_value(&report).expect("json");
+    let removed = saved
+        .pointer_mut("/summary/0")
+        .and_then(serde_json::Value::as_object_mut)
+        .map(|summary| summary.remove("pass_cutoff"));
+    assert_eq!(removed, Some(Some(json!(0.5))));
+
+    let loaded: rig_evals::Report = serde_json::from_value(saved).expect("an old report");
+    assert_eq!(loaded.summary.first().and_then(|s| s.pass_cutoff), None);
 }

@@ -499,7 +499,7 @@ impl Report {
                 cells.push(
                     summary
                         .pass_cutoff
-                        .map_or("-".to_owned(), |cutoff| format!("{cutoff:.2}")),
+                        .map_or("-".to_owned(), |cutoff| format!("{cutoff}")),
                 );
             }
             cells.push(mean);
