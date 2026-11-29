@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.47.7 (2026-11-29)
+
+- No changes; released with the other crates.
+
 ## 0.47.6 (2026-11-28)
 
 - Example `console`: `RIG_MODEL=opencode-go/<model>` (key in `OPENCODE_GO_API_KEY`) or `RIG_MODEL=<id>` (OpenRouter) runs it on a live model. Unset, it stays scripted and needs no key. The dev-dependency on rig-core enables `reqwest` and `rustls`; the library is unchanged.
