@@ -321,13 +321,19 @@ impl RemoteAgentBuilder {
 
     /// Activate the extension `uri` on every call. Repeat it for more.
     ///
+    /// A URI already added is ignored, so each one is sent once. The order of
+    /// the first additions is kept.
+    ///
     /// A v1.0 agent gets the `A2A-Extensions` header and a v0.3 agent the
     /// `X-A2A-Extensions` header, as the protocol version it declares
     /// requires. An agent that marks the extension `required` refuses calls
     /// without it. The card is fetched without it.
     #[must_use]
     pub fn extension(mut self, uri: impl Into<String>) -> Self {
-        self.extensions.push(uri.into());
+        let uri = uri.into();
+        if !self.extensions.contains(&uri) {
+            self.extensions.push(uri);
+        }
         self
     }
 
