@@ -8,7 +8,7 @@ use rig_a2a::AgentExtension;
 use rig_a2a::a2a::{Message, Part, Role, SendMessageRequest};
 use rig_a2a::{A2aServer, RemoteAgent, V03_PATH};
 use rig_agent::{Agent, AgentBuilder};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 
 const REQUIRED: &str = "https://example.com/ext/required/v1";
@@ -491,13 +491,13 @@ fn observing(seen: Seen) -> Agent {
 }
 
 /// One call to the server, on the v0.3 or v1.0 surface and streaming or not,
-/// with `activated` in the surface's extensions header when set. Reads the
-/// whole reply, so the run has finished when this returns.
+/// with `header` (name, value) set when given. Reads the whole reply, so the
+/// run has finished when this returns.
 async fn call(
     url: &str,
     v03: bool,
     streaming: bool,
-    activated: Option<&str>,
+    header: Option<(&str, &str)>,
 ) -> anyhow::Result<()> {
     let request = if v03 {
         let method = if streaming {
@@ -519,8 +519,8 @@ async fn call(
         let mut request = reqwest::Client::new()
             .post(format!("{url}{V03_PATH}"))
             .json(&body);
-        if let Some(uris) = activated {
-            request = request.header("X-A2A-Extensions", uris);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
         }
         request
     } else {
@@ -539,8 +539,8 @@ async fn call(
             .post(format!("{url}/rest/{path}"))
             .header("A2A-Version", "1.0")
             .json(&body);
-        if let Some(uris) = activated {
-            request = request.header("A2A-Extensions", uris);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
         }
         request
     };
@@ -566,7 +566,13 @@ async fn a_tool_sees_only_the_declared_extensions_the_request_activated() -> any
             None,
         )
         .await?;
-        call(&url, v03, streaming, Some(&activated)).await?;
+        call(
+            &url,
+            v03,
+            streaming,
+            Some((contract_header(v03), activated.as_str())),
+        )
+        .await?;
         let calls = seen
             .lock()
             .map_err(|_| anyhow::anyhow!("poisoned"))?
@@ -596,6 +602,143 @@ async fn a_tool_sees_no_extensions_when_the_request_activates_none() -> anyhow::
             .clone();
         ensure!(
             calls == [Vec::<String>::new()],
+            "v03={v03} streaming={streaming}: tool saw {calls:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The header that carries the activation on a surface, by protocol version.
+fn contract_header(v03: bool) -> &'static str {
+    if v03 {
+        "X-A2A-Extensions"
+    } else {
+        "A2A-Extensions"
+    }
+}
+
+/// An agent that calls the tool `T` once, then answers.
+fn agent_calling<T: Tool + 'static>(tool: T) -> Agent {
+    AgentBuilder::new(MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("call-1", T::NAME, serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]))
+    .name("Observer")
+    .tool(tool)
+    .default_max_turns(2)
+    .build()
+}
+
+/// A tool that records what it sees in its own task and in a task it spawns.
+struct SpawnObserve(Seen);
+
+impl Tool for SpawnObserve {
+    const NAME: &'static str = "spawn_observe";
+    type Args = serde_json::Value;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Records the extensions in its own task and in a spawned one".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    async fn call(&self, _: &mut ToolContext, _: Self::Args) -> Result<String, Self::Error> {
+        let here = rig_a2a::activated_extensions();
+        let there = tokio::spawn(async { rig_a2a::activated_extensions() })
+            .await
+            .unwrap_or_default();
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push(here);
+            seen.push(there);
+        }
+        Ok("recorded".into())
+    }
+}
+
+#[tokio::test]
+async fn a_tool_in_a_spawned_task_sees_no_extensions() -> anyhow::Result<()> {
+    for (v03, streaming) in SURFACES {
+        let seen = Seen::default();
+        let url = serve_agent(
+            agent_calling(SpawnObserve(Arc::clone(&seen))),
+            vec![extension(OPTIONAL, None)],
+            None,
+        )
+        .await?;
+        call(&url, v03, streaming, Some((contract_header(v03), OPTIONAL))).await?;
+        let calls = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .clone();
+        ensure!(
+            calls == [vec![OPTIONAL.to_owned()], Vec::new()],
+            "v03={v03} streaming={streaming}: tool saw {calls:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plain_a2a_extensions_header_on_v03_is_seen_too() -> anyhow::Result<()> {
+    let seen = Seen::default();
+    let url = serve_agent(
+        agent_calling(Observe(Arc::clone(&seen))),
+        vec![extension(OPTIONAL, None)],
+        None,
+    )
+    .await?;
+    call(&url, true, false, Some(("A2A-Extensions", OPTIONAL))).await?;
+    let calls = seen
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?
+        .clone();
+    ensure!(calls == [vec![OPTIONAL.to_owned()]], "tool saw {calls:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tool_in_a_typed_run_sees_the_activated_extensions() -> anyhow::Result<()> {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct Answer {
+        title: String,
+    }
+
+    for (v03, streaming) in SURFACES {
+        let seen = Seen::default();
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("call-1", Observe::NAME, serde_json::json!({})),
+            MockTurn::text(r#"{"title": "done"}"#),
+        ]);
+        let agent = AgentBuilder::new(model)
+            .name("Typed")
+            .tool(Observe(Arc::clone(&seen)))
+            .default_max_turns(2)
+            .build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = A2aServer::new(agent, &url)
+            .extension(extension(OPTIONAL, None))
+            .typed::<Answer>()
+            .into_router();
+        tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
+
+        call(&url, v03, streaming, Some((contract_header(v03), OPTIONAL))).await?;
+        let calls = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .clone();
+        ensure!(
+            calls == [vec![OPTIONAL.to_owned()]],
             "v03={v03} streaming={streaming}: tool saw {calls:?}"
         );
     }

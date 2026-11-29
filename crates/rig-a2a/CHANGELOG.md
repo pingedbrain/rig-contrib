@@ -4,7 +4,7 @@ Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
 ## Unreleased
 
-- Added `rig_a2a::activated_extensions()`, which a tool or hook reads during an agent run to get the declared extension URIs its request activated (v1.0 `A2A-Extensions` or v0.3 `X-A2A-Extensions`, streaming or not). The list is sorted and holds only URIs declared with `A2aServer::extension`. It is empty when none was activated, and outside a run. Nothing changes for code that does not call it.
+- Added `rig_a2a::activated_extensions()`, which a tool or hook reads during an agent run to get the declared extension URIs its request activated (v1.0 `A2A-Extensions` or v0.3 `X-A2A-Extensions`, streaming or not). The list is sorted and holds only URIs declared with `A2aServer::extension`. It is empty when none was activated, and outside a run. A tool that runs its work on a spawned task sees an empty list there, so it reads the list first. Nothing changes for code that does not call it.
 
 ## 0.47.6 (2026-11-28)
 

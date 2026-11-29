@@ -54,6 +54,10 @@ tokio::task_local! {
 /// server does not declare is left out. It is empty when the request activated
 /// none, and outside an A2A run.
 ///
+/// The list is task-local. It is visible only on the task that polls the
+/// run. A tool that moves its work to `tokio::spawn`, `spawn_blocking` or
+/// another thread sees an empty list there. Read the list before spawning.
+///
 /// ```
 /// let activated: Vec<String> = rig_a2a::activated_extensions();
 /// assert!(activated.is_empty());

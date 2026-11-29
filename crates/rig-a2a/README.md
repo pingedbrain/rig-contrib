@@ -359,7 +359,12 @@ the bearer guard (401) or the host check (403) carries no echo.
 A tool or hook in the agent run can read the declared extensions its request activated with
 `rig_a2a::activated_extensions()`. The list holds only URIs the server declares, sorted. It
 is empty when the request activated none, and outside a run. The list is per request and
-covers both the v1.0 and v0.3 surfaces, streaming or not.
+covers both the v1.0 and v0.3 surfaces, streaming or not. On v0.3 the contract header is
+`X-A2A-Extensions`. A plain `A2A-Extensions` header sent to the v0.3 surface is seen too.
+
+The list is visible only on the task that polls the run. A tool that moves its work to
+`tokio::spawn`, `spawn_blocking` or another thread sees an empty list, so it must read the
+list before spawning.
 
 The extended agent card is not exempt. `GetExtendedAgentCard` (JSON-RPC and
 `/rest/extendedAgentCard`) goes through the same SDK check, so a caller must activate every
