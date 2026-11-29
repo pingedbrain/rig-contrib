@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Reports: an `LlmJudge` or `AgentCoreEvaluator` shows its pass cutoff (its threshold) as a "Pass cutoff" column in Markdown, and as `pass_cutoff` in each evaluator's JSON summary. The column appears only when an evaluator has a cutoff, and the JSON field is left out otherwise. `Evaluator::pass_cutoff` is a new provided method that returns `None` by default.
+
 ## 0.47.6 (2026-11-28)
 
 - Markdown: the "Threshold" column is "Min pass rate". It shows the experiment's lowest pass rate that passes, not an evaluator's score cutoff (an `LlmJudge` threshold is not in the report). JSON field names are unchanged.

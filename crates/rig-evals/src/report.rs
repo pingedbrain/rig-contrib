@@ -125,6 +125,11 @@ pub struct EvaluatorSummary {
     /// in `pass_rate`). See [`Report::pass_hat_k`].
     #[serde(default)]
     pub pass_hat_k: Option<f64>,
+    /// The score at or above which the evaluator passes a run, when it has
+    /// one (an [`LlmJudge`](crate::LlmJudge)'s threshold). `None` otherwise;
+    /// left out of the JSON then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_cutoff: Option<f64>,
 }
 
 /// Model tokens over all trials.
@@ -189,18 +194,18 @@ pub struct Report {
 }
 
 impl Report {
-    /// Summarize `trials`, scored by `evaluators` with minimum pass rates
-    /// `thresholds` (1 for the others).
+    /// Summarize `trials`, scored by `evaluators` (each with its pass cutoff,
+    /// if any) with minimum pass rates `thresholds` (1 for the others).
     pub(crate) fn new(
         experiment: String,
         repetitions: usize,
         trials: Vec<TrialResult>,
-        evaluators: &[String],
+        evaluators: &[(String, Option<f64>)],
         thresholds: &[(String, f64)],
     ) -> Self {
         let summary: Vec<EvaluatorSummary> = evaluators
             .iter()
-            .map(|evaluator| {
+            .map(|(evaluator, pass_cutoff)| {
                 let scores = trials
                     .iter()
                     .flat_map(|trial| &trial.scores)
@@ -233,6 +238,7 @@ impl Report {
                     not_applicable,
                     pass_at_k: mean_over_cases(&trials, evaluator, repetitions, pass_at),
                     pass_hat_k: mean_over_cases(&trials, evaluator, repetitions, pass_hat),
+                    pass_cutoff: *pass_cutoff,
                 }
             })
             .collect();
@@ -444,11 +450,22 @@ impl Report {
         );
         // pass@k and pass^k only say something beyond the pass rate with repetitions.
         let multi = self.repetitions > 1;
+        // The pass cutoff is a column only when some evaluator has one.
+        let cutoffs = self
+            .summary
+            .iter()
+            .any(|summary| summary.pass_cutoff.is_some());
+        let mut header = vec!["Evaluator", "Pass rate"];
         if multi {
-            md.push_str("| Evaluator | Pass rate | pass@k | pass^k | Min pass rate | Mean | Passed | Result |\n|---|---|---|---|---|---|---|---|\n");
-        } else {
-            md.push_str("| Evaluator | Pass rate | Min pass rate | Mean | Passed | Result |\n|---|---|---|---|---|---|\n");
+            header.extend(["pass@k", "pass^k"]);
         }
+        header.push("Min pass rate");
+        if cutoffs {
+            header.push("Pass cutoff");
+        }
+        header.extend(["Mean", "Passed", "Result"]);
+        let _ = writeln!(md, "| {} |", header.join(" | "));
+        let _ = writeln!(md, "|{}", "---|".repeat(header.len()));
         for (summary, threshold) in self.summary.iter().zip(&self.thresholds) {
             let applicable = summary.count > 0;
             let (rate, mean) = if applicable {
@@ -469,26 +486,29 @@ impl Report {
                 (true, true) => "pass",
                 (true, false) => "FAIL",
             };
-            let at_k = if multi {
+            let mut cells = vec![cell(&summary.evaluator), rate];
+            if multi {
                 let percent = |value: Option<f64>| {
                     value.map_or("N/A".to_owned(), |v| format!("{:.0}%", v * 100.0))
                 };
-                format!(
-                    "{} | {} | ",
-                    percent(summary.pass_at_k),
-                    percent(summary.pass_hat_k)
-                )
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                md,
-                "| {} | {rate} | {at_k}{:.0}% | {mean} | {}/{}{not_applicable} | {result} |",
-                cell(&summary.evaluator),
-                threshold.min_pass_rate * 100.0,
-                summary.passed,
-                summary.count,
-            );
+                cells.push(percent(summary.pass_at_k));
+                cells.push(percent(summary.pass_hat_k));
+            }
+            cells.push(format!("{:.0}%", threshold.min_pass_rate * 100.0));
+            if cutoffs {
+                cells.push(
+                    summary
+                        .pass_cutoff
+                        .map_or("-".to_owned(), |cutoff| format!("{cutoff}")),
+                );
+            }
+            cells.push(mean);
+            cells.push(format!(
+                "{}/{}{not_applicable}",
+                summary.passed, summary.count
+            ));
+            cells.push(result.to_owned());
+            let _ = writeln!(md, "| {} |", cells.join(" | "));
         }
         let judges = if self.judge_tokens == Tokens::default() {
             String::new()

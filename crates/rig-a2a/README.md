@@ -331,7 +331,8 @@ callers without the token. The v0.3 surface has no extended card.
 ## Agent extensions
 
 An A2A extension is declared with `A2aServer::extension`. It appears in the card's
-`capabilities.extensions`. Call it once per extension. Unset, the card omits
+`capabilities.extensions`. A repeated URI is ignored; the first declaration,
+including its `required` flag, is kept. Unset, the card omits
 `extensions`:
 
 ```rust

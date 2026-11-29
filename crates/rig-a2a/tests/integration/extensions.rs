@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::ensure;
 use rig_a2a::AgentExtension;
 use rig_a2a::a2a::{Message, Part, Role, SendMessageRequest};
+use rig_a2a::axum;
 use rig_a2a::{A2aServer, RemoteAgent, V03_PATH};
 use rig_agent::{Agent, AgentBuilder};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
@@ -742,5 +743,77 @@ async fn a_tool_in_a_typed_run_sees_the_activated_extensions() -> anyhow::Result
             "v03={v03} streaming={streaming}: tool saw {calls:?}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_extension_is_listed_once_and_the_first_declaration_wins() -> anyhow::Result<()>
+{
+    let url = serve(vec![
+        extension(REQUIRED, Some(true)),
+        extension(OPTIONAL, None),
+        extension(REQUIRED, Some(false)),
+    ])
+    .await?;
+    let uris = listed(&url).await?;
+    ensure!(uris == [REQUIRED, OPTIONAL], "listed: {uris:?}");
+    // The first declaration still says `required`, so a call without it is refused.
+    let refused = send(&url, None).await?;
+    let body = refused.text().await?;
+    ensure!(
+        body.contains(&format!("extension support required: {REQUIRED}")),
+        "the second declaration overrode the first: {body}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_extension_is_sent_once_by_the_client() -> anyhow::Result<()> {
+    // Records the `A2A-Extensions` header values each request carries.
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let recorder = Arc::clone(&seen);
+    let app = A2aServer::new(
+        AgentBuilder::new(answering("once")).name("Echo").build(),
+        &url,
+    )
+    .extension(extension(OPTIONAL, None))
+    .into_router()
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let seen = Arc::clone(&recorder);
+            async move {
+                let values: Vec<String> = request
+                    .headers()
+                    .get_all("a2a-extensions")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .map(str::to_owned)
+                    .collect();
+                if !values.is_empty()
+                    && let Ok(mut seen) = seen.lock()
+                {
+                    seen.extend(values);
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
+
+    let reply = RemoteAgent::builder(&url)
+        .extension(OPTIONAL)
+        .extension(OPTIONAL)
+        .connect()
+        .await?
+        .send("hi", None)
+        .await?;
+    ensure!(reply.text == "once", "reply: {reply:?}");
+    let seen = seen
+        .lock()
+        .map_err(|e| anyhow::anyhow!("lock: {e}"))?
+        .clone();
+    ensure!(seen == [OPTIONAL], "header values sent: {seen:?}");
     Ok(())
 }
