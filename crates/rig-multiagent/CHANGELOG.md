@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-multiagent 0.47.x works with Rig 0.47.
 
+## 0.47.7 (2026-11-29)
+
+- No changes; released with the other crates.
+
 ## 0.47.6 (2026-11-28)
 
 - Tests: a corrupt checkpoint is refused on resume and never restarts the run.
