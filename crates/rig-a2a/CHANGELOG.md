@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Added `rig_a2a::activated_extensions()`, which a tool or hook reads during an agent run to get the declared extension URIs its request activated (v1.0 `A2A-Extensions` or v0.3 `X-A2A-Extensions`, streaming or not). The list is sorted and holds only URIs declared with `A2aServer::extension`. It is empty when none was activated, and outside a run. Nothing changes for code that does not call it.
+
 ## 0.47.6 (2026-11-28)
 
 - Added `A2aServer::extension(extension)`, which declares an A2A extension in the card's `capabilities.extensions`. The SDK refuses a request that does not activate a `required` extension, and the server echoes the activated extensions it declares in the `A2A-Extensions` response header. Unset, the card omits `extensions`.

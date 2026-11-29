@@ -1,15 +1,19 @@
 //! Agent extensions on the card and the `A2A-Extensions` header, over loopback.
 #![cfg(not(target_family = "wasm"))]
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::ensure;
 use rig_a2a::AgentExtension;
 use rig_a2a::a2a::{Message, Part, Role, SendMessageRequest};
 use rig_a2a::{A2aServer, RemoteAgent, V03_PATH};
 use rig_agent::{Agent, AgentBuilder};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 
 const REQUIRED: &str = "https://example.com/ext/required/v1";
 const OPTIONAL: &str = "https://example.com/ext/optional/v1";
+const UNDECLARED: &str = "https://example.com/ext/undeclared/v1";
 
 fn agent() -> Agent {
     AgentBuilder::new(MockCompletionModel::from_stream_turns(Vec::<
@@ -436,5 +440,164 @@ async fn remote_agent_activates_the_extensions_it_is_given() -> anyhow::Result<(
         .send("hi", None)
         .await?;
     ensure!(reply.text == "v0.3 answer", "v0.3 reply: {reply:?}");
+    Ok(())
+}
+
+/// The activated extensions a tool saw on each call, in call order.
+type Seen = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// A tool that records `activated_extensions()` when the model calls it.
+struct Observe(Seen);
+
+impl Tool for Observe {
+    const NAME: &'static str = "observe";
+    type Args = serde_json::Value;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Records the extensions the caller activated".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    async fn call(&self, _: &mut ToolContext, _: Self::Args) -> Result<String, Self::Error> {
+        let activated = rig_a2a::activated_extensions();
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push(activated);
+        }
+        Ok("recorded".into())
+    }
+}
+
+/// An agent that calls `observe` once, then answers.
+fn observing(seen: Seen) -> Agent {
+    AgentBuilder::new(MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("call-1", "observe", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]))
+    .name("Observer")
+    .tool(Observe(seen))
+    .default_max_turns(2)
+    .build()
+}
+
+/// One call to the server, on the v0.3 or v1.0 surface and streaming or not,
+/// with `activated` in the surface's extensions header when set. Reads the
+/// whole reply, so the run has finished when this returns.
+async fn call(
+    url: &str,
+    v03: bool,
+    streaming: bool,
+    activated: Option<&str>,
+) -> anyhow::Result<()> {
+    let request = if v03 {
+        let method = if streaming {
+            "message/stream"
+        } else {
+            "message/send"
+        };
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": {"message": {
+                "kind": "message",
+                "messageId": "m-1",
+                "role": "user",
+                "parts": [{"kind": "text", "text": "hi"}],
+            }},
+        });
+        let mut request = reqwest::Client::new()
+            .post(format!("{url}{V03_PATH}"))
+            .json(&body);
+        if let Some(uris) = activated {
+            request = request.header("X-A2A-Extensions", uris);
+        }
+        request
+    } else {
+        let path = if streaming {
+            "message:stream"
+        } else {
+            "message:send"
+        };
+        let body = SendMessageRequest {
+            message: Message::new(Role::User, vec![Part::text("hi")]),
+            configuration: None,
+            metadata: None,
+            tenant: None,
+        };
+        let mut request = reqwest::Client::new()
+            .post(format!("{url}/rest/{path}"))
+            .header("A2A-Version", "1.0")
+            .json(&body);
+        if let Some(uris) = activated {
+            request = request.header("A2A-Extensions", uris);
+        }
+        request
+    };
+    let response = request.send().await?;
+    let status = response.status();
+    let body = response.text().await?;
+    ensure!(status.is_success(), "status {status}: {body}");
+    ensure!(!body.contains("\"error\""), "error reply: {body}");
+    Ok(())
+}
+
+/// The four surfaces: v1.0 and v0.3, each as a plain and a streamed call.
+const SURFACES: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+#[tokio::test]
+async fn a_tool_sees_only_the_declared_extensions_the_request_activated() -> anyhow::Result<()> {
+    let activated = format!("{OPTIONAL}, {UNDECLARED}");
+    for (v03, streaming) in SURFACES {
+        let seen = Seen::default();
+        let url = serve_agent(
+            observing(Arc::clone(&seen)),
+            vec![extension(OPTIONAL, None)],
+            None,
+        )
+        .await?;
+        call(&url, v03, streaming, Some(&activated)).await?;
+        let calls = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .clone();
+        ensure!(
+            calls == [vec![OPTIONAL.to_owned()]],
+            "v03={v03} streaming={streaming}: tool saw {calls:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tool_sees_no_extensions_when_the_request_activates_none() -> anyhow::Result<()> {
+    for (v03, streaming) in SURFACES {
+        let seen = Seen::default();
+        let url = serve_agent(
+            observing(Arc::clone(&seen)),
+            vec![extension(OPTIONAL, None)],
+            None,
+        )
+        .await?;
+        call(&url, v03, streaming, None).await?;
+        let calls = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .clone();
+        ensure!(
+            calls == [Vec::<String>::new()],
+            "v03={v03} streaming={streaming}: tool saw {calls:?}"
+        );
+    }
     Ok(())
 }

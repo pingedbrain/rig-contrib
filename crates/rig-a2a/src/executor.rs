@@ -9,7 +9,7 @@ use a2a::{
     A2AError, Artifact, Message, Part, Role, StreamResponse, Task, TaskArtifactUpdateEvent, TaskId,
     TaskState, TaskStatus, TaskStatusUpdateEvent, new_message_id,
 };
-use a2a_server::{AgentExecutor, ExecutorContext};
+use a2a_server::{AgentExecutor, ExecutorContext, ServiceParams};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::StreamExt;
@@ -38,6 +38,49 @@ pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 32;
 pub const DEFAULT_MAX_RUN_DURATION: Duration = Duration::from_secs(600);
 
 type Running = Arc<Mutex<HashMap<TaskId, AbortHandle>>>;
+
+tokio::task_local! {
+    /// The extensions the current run's request activated, set around each
+    /// poll of the run so tools and hooks running inside it can read them.
+    static ACTIVATED: Arc<[String]>;
+}
+
+/// The declared A2A extensions the request of the current agent run
+/// activated, sorted and without repeats.
+///
+/// Call it from a tool or a hook while an A2A run answers a request. The list
+/// holds only the URIs the server declares with
+/// [`A2aServer::extension`](crate::A2aServer::extension); an activated URI the
+/// server does not declare is left out. It is empty when the request activated
+/// none, and outside an A2A run.
+///
+/// ```
+/// let activated: Vec<String> = rig_a2a::activated_extensions();
+/// assert!(activated.is_empty());
+/// ```
+#[must_use]
+pub fn activated_extensions() -> Vec<String> {
+    ACTIVATED
+        .try_with(|activated| activated.to_vec())
+        .unwrap_or_default()
+}
+
+/// The declared extensions a request activated, from its service params (the
+/// headers the SDK passes on, keyed in lowercase).
+fn activated_from(params: &ServiceParams, declared: &[String]) -> Arc<[String]> {
+    let mut activated: Vec<String> = params
+        .get(crate::server::EXTENSIONS_HEADER.as_str())
+        .into_iter()
+        .flatten()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|uri| declared.iter().any(|declared| declared == uri))
+        .map(str::to_owned)
+        .collect();
+    activated.sort_unstable();
+    activated.dedup();
+    activated.into()
+}
 
 /// A typed run, erased: the agent, the prompt and the history in; the answer
 /// as JSON and the run's transcript out, or what to tell the caller. `Send`
@@ -78,6 +121,8 @@ pub struct A2aExecutor {
     slots: Arc<tokio::sync::Semaphore>,
     max_run: Duration,
     typed: Option<TypedAnswer>,
+    /// The extensions the server declares; set by `A2aServer`.
+    declared: Arc<[String]>,
 }
 
 impl A2aExecutor {
@@ -92,7 +137,15 @@ impl A2aExecutor {
             slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_TASKS)),
             max_run: DEFAULT_MAX_RUN_DURATION,
             typed: None,
+            declared: Arc::from(Vec::new()),
         }
+    }
+
+    /// The executor with `declared` as the extensions a run may see as
+    /// activated.
+    pub(crate) fn declaring(mut self, declared: Arc<[String]>) -> Self {
+        self.declared = declared;
+        self
     }
 
     /// Answer every task with a `T`, as one JSON data part: the agent runs
@@ -239,6 +292,7 @@ fn run(
 ) -> impl futures::Stream<Item = Result<StreamResponse, A2AError>> + Send + 'static {
     async_stream::stream! {
         let _registered = registered;
+        let activated = activated_from(&ctx.service_params, &executor.declared);
         let ids = Ids {
             task: ctx.task_id,
             context: ctx.context_id,
@@ -309,7 +363,10 @@ fn run(
         };
         let deadline = tokio::time::Instant::now() + executor.max_run;
         if let Some(typed) = &executor.typed {
-            let answer = tracing::Instrument::instrument(typed(executor.agent.clone(), prompt, prior), span.clone());
+            let answer = ACTIVATED.scope(
+                Arc::clone(&activated),
+                tracing::Instrument::instrument(typed(executor.agent.clone(), prompt, prior), span.clone()),
+            );
             match tokio::time::timeout_at(deadline, answer).await {
                 Err(_) => {
                     end("failed_timeout");
@@ -336,7 +393,10 @@ fn run(
         let mut stream = span.in_scope(|| executor.agent.prompt(prompt).history(prior).stream());
         let mut streamed = false;
         loop {
-            let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+            // Each poll runs inside the scope, so a tool the model calls sees
+            // the activation. The run itself does not spawn tasks for tools.
+            let next = ACTIVATED.scope(Arc::clone(&activated), stream.next());
+            let item = match tokio::time::timeout_at(deadline, next).await {
                 Ok(Some(item)) => item,
                 Ok(None) => break,
                 Err(_) => {

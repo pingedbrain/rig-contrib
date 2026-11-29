@@ -353,9 +353,13 @@ fn serve_with_extension(agent: Agent, url: &str) -> A2aServer {
 A client activates an extension with the `A2A-Extensions` header, comma-separated or
 repeated. The server echoes the activated extensions it declares in the response's
 `A2A-Extensions` header. An extension marked `required: true` is enforced by the SDK:
-a request that does not activate it gets `ExtensionSupportRequiredError`. The agent run
-does not see which extensions a request activated. A call refused by the bearer guard (401)
-or the host check (403) carries no echo.
+a request that does not activate it gets `ExtensionSupportRequiredError`. A call refused by
+the bearer guard (401) or the host check (403) carries no echo.
+
+A tool or hook in the agent run can read the declared extensions its request activated with
+`rig_a2a::activated_extensions()`. The list holds only URIs the server declares, sorted. It
+is empty when the request activated none, and outside a run. The list is per request and
+covers both the v1.0 and v0.3 surfaces, streaming or not.
 
 The extended agent card is not exempt. `GetExtendedAgentCard` (JSON-RPC and
 `/rest/extendedAgentCard`) goes through the same SDK check, so a caller must activate every
