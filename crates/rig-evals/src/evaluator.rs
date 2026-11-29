@@ -143,6 +143,14 @@ pub trait Evaluator: WasmCompatSend + WasmCompatSync {
         trial: &'a Trial,
     ) -> WasmBoxedFuture<'a, Result<Score, EvalError>>;
 
+    /// The score at or above which a run passes, for an evaluator with a
+    /// cutoff such as an [`LlmJudge`](crate::LlmJudge)'s threshold. The
+    /// report shows it next to the evaluator's results. `None`, the default,
+    /// for an evaluator without one.
+    fn pass_cutoff(&self) -> Option<f64> {
+        None
+    }
+
     /// This evaluator under another name: to use two of a kind in one
     /// experiment.
     fn named(self, name: impl Into<String>) -> Named<Self>
@@ -173,5 +181,9 @@ impl<E: Evaluator> Evaluator for Named<E> {
         trial: &'a Trial,
     ) -> WasmBoxedFuture<'a, Result<Score, EvalError>> {
         self.inner.evaluate(case, trial)
+    }
+
+    fn pass_cutoff(&self) -> Option<f64> {
+        self.inner.pass_cutoff()
     }
 }

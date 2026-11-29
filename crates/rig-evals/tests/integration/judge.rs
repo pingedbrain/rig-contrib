@@ -4,8 +4,8 @@ use rig_agent::AgentBuilder;
 use rig_core::completion::FinishReason;
 use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use rig_evals::{
-    Case, Evaluator, Experiment, LlmJudge, TargetError, TargetOutput, ToolCall, Trial, Turn,
-    target_fn,
+    Case, Dataset, Evaluator, Experiment, LlmJudge, TargetError, TargetOutput, ToolCall, Trial,
+    Turn, evaluators, target_fn,
 };
 use serde_json::json;
 
@@ -330,4 +330,66 @@ async fn presets_keep_the_default_threshold_and_can_be_retuned() {
         .expect("a verdict");
     assert!(!score.passed);
     assert_eq!(score.evaluator, "goal_success");
+}
+
+/// The judge's threshold is its pass cutoff, kept through `named`. The
+/// report shows the cutoff for the judge only: a column in Markdown, a
+/// field in JSON.
+#[tokio::test]
+async fn the_report_shows_the_pass_cutoff_of_judges_only() {
+    let model = MockCompletionModel::from_turns([MockTurn::text(
+        r#"{"score": 0.6, "reasoning": "Partly."}"#,
+    )]);
+    let judge = LlmJudge::goal_success(AgentBuilder::new(model).build()).threshold(0.7);
+    assert_eq!(judge.pass_cutoff(), Some(0.7));
+    let renamed = LlmJudge::new(
+        AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::text("{}")])).build(),
+        "Is it polite?",
+    )
+    .threshold(0.4)
+    .named("renamed");
+    assert_eq!(renamed.pass_cutoff(), Some(0.4));
+
+    let answer = |_case: Case| async { Ok::<_, TargetError>("Paris") };
+    let report = Experiment::new("cutoff")
+        .dataset(std::iter::once(case()).collect::<Dataset>())
+        .target(target_fn(answer))
+        .evaluator(judge)
+        .evaluator(evaluators::contains("Paris"))
+        .run()
+        .await
+        .expect("a report");
+
+    let cutoffs: Vec<Option<f64>> = report.summary.iter().map(|s| s.pass_cutoff).collect();
+    assert_eq!(cutoffs, vec![Some(0.7), None]);
+
+    let markdown = report.to_markdown();
+    assert!(
+        markdown.contains(
+            "| Evaluator | Pass rate | Min pass rate | Pass cutoff | Mean | Passed | Result |"
+        ),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("| goal_success | 0% | 100% | 0.70 | 0.60 |"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("| contains | 100% | 100% | - |"),
+        "{markdown}"
+    );
+
+    let json = serde_json::to_value(&report).expect("json");
+    assert_eq!(json.pointer("/summary/0/pass_cutoff"), Some(&json!(0.7)));
+    assert_eq!(json.pointer("/summary/1/pass_cutoff"), None);
+
+    // Without a judge, the Markdown has no cutoff column.
+    let plain = Experiment::new("plain")
+        .dataset(std::iter::once(case()).collect::<Dataset>())
+        .target(target_fn(answer))
+        .evaluator(evaluators::contains("Paris"))
+        .run()
+        .await
+        .expect("a report");
+    assert!(!plain.to_markdown().contains("Pass cutoff"));
 }

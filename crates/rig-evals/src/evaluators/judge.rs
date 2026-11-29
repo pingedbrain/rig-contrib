@@ -205,6 +205,10 @@ impl Evaluator for LlmJudge {
         self.name
     }
 
+    fn pass_cutoff(&self) -> Option<f64> {
+        Some(self.threshold)
+    }
+
     fn evaluate<'a>(
         &'a self,
         case: &'a Case,
