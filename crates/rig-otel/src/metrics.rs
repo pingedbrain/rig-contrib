@@ -13,24 +13,41 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::{LookupSpan, SpanRef};
 
-/// Bucket boundaries the GenAI semantic conventions advise for
-/// `gen_ai.client.operation.duration`, in seconds.
-const DURATION_BUCKETS: [f64; 14] = [
+/// Bucket boundaries the GenAI semantic conventions advise for the duration
+/// metrics (`gen_ai.client.inference.duration`, `gen_ai.client.embeddings.duration`,
+/// `gen_ai.client.operation.duration`), in seconds.
+const SPEC_DURATION_BUCKETS: [f64; 12] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+/// Exponential buckets for the `rig.*` duration metrics, which the
+/// semantic conventions do not define.
+const RIG_DURATION_BUCKETS: [f64; 14] = [
     0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
 ];
 
-/// Bucket boundaries the GenAI semantic conventions advise for
-/// `gen_ai.client.token.usage`.
+/// Bucket boundaries the GenAI semantic conventions advise for the token
+/// histograms (`gen_ai.client.inference.operation.*_tokens`,
+/// `gen_ai.client.embeddings.operation.input_tokens`).
 const TOKEN_BUCKETS: [f64; 14] = [
     1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0,
     16777216.0, 67108864.0,
 ];
 
-/// Records `gen_ai.client.operation.duration` for every span with a
-/// `gen_ai.operation.name` (Rig's `chat`, `execute_tool`, `invoke_agent`)
-/// and `gen_ai.client.token.usage` for the model calls that report tokens (not
-/// for `invoke_agent` or `execute_tool`, whose totals repeat the model calls'). Cached
-/// input and reasoning tokens go to `rig.token.usage`, by `rig.token.type`.
+/// Records the GenAI semconv duration and token metrics from Rig's spans.
+///
+/// Durations: `chat`, `text_completion` and `generate_content` go to
+/// `gen_ai.client.inference.duration`, `embeddings` to
+/// `gen_ai.client.embeddings.duration`, and other operations to
+/// `gen_ai.client.operation.duration`. `invoke_agent` and `execute_tool` get
+/// no GenAI duration: the semconv says not to report one for them.
+///
+/// Tokens: model calls only. `chat`, `text_completion` and `generate_content`
+/// go to `gen_ai.client.inference.operation.{input,output}_tokens`, and
+/// `embeddings` to `gen_ai.client.embeddings.operation.input_tokens`. An
+/// `invoke_agent` span's totals repeat the model calls', so it records none.
+/// Cached input and reasoning tokens go to `rig.token.usage`, by
+/// `rig.token.type`.
 ///
 /// Also derives tool and model-request metrics from the same spans:
 /// `execute_tool` spans give the tool counts, durations and errors, and
@@ -38,8 +55,12 @@ const TOKEN_BUCKETS: [f64; 14] = [
 /// attempt, not one completed turn: a turn the hooks reject and a retried
 /// request each get their own span, and so are counted.
 pub(crate) struct GenAiMetrics {
-    duration: Histogram<f64>,
-    tokens: Histogram<u64>,
+    inference_duration: Histogram<f64>,
+    embeddings_duration: Histogram<f64>,
+    operation_duration: Histogram<f64>,
+    inference_input_tokens: Histogram<u64>,
+    inference_output_tokens: Histogram<u64>,
+    embeddings_input_tokens: Histogram<u64>,
     extra_tokens: Histogram<u64>,
     tool_calls: Counter<u64>,
     tool_successes: Counter<u64>,
@@ -52,16 +73,40 @@ pub(crate) struct GenAiMetrics {
 impl GenAiMetrics {
     pub(crate) fn new(meter: &Meter) -> Self {
         Self {
-            duration: meter
+            inference_duration: meter
+                .f64_histogram("gen_ai.client.inference.duration")
+                .with_unit("s")
+                .with_description("GenAI client inference operation duration")
+                .with_boundaries(SPEC_DURATION_BUCKETS.to_vec())
+                .build(),
+            embeddings_duration: meter
+                .f64_histogram("gen_ai.client.embeddings.duration")
+                .with_unit("s")
+                .with_description("GenAI client embeddings operation duration")
+                .with_boundaries(SPEC_DURATION_BUCKETS.to_vec())
+                .build(),
+            operation_duration: meter
                 .f64_histogram("gen_ai.client.operation.duration")
                 .with_unit("s")
                 .with_description("GenAI operation duration")
-                .with_boundaries(DURATION_BUCKETS.to_vec())
+                .with_boundaries(SPEC_DURATION_BUCKETS.to_vec())
                 .build(),
-            tokens: meter
-                .u64_histogram("gen_ai.client.token.usage")
+            inference_input_tokens: meter
+                .u64_histogram("gen_ai.client.inference.operation.input_tokens")
                 .with_unit("{token}")
-                .with_description("Number of input and output tokens used")
+                .with_description("The number of input tokens used per inference operation")
+                .with_boundaries(TOKEN_BUCKETS.to_vec())
+                .build(),
+            inference_output_tokens: meter
+                .u64_histogram("gen_ai.client.inference.operation.output_tokens")
+                .with_unit("{token}")
+                .with_description("The number of output tokens used per inference operation")
+                .with_boundaries(TOKEN_BUCKETS.to_vec())
+                .build(),
+            embeddings_input_tokens: meter
+                .u64_histogram("gen_ai.client.embeddings.operation.input_tokens")
+                .with_unit("{token}")
+                .with_description("The number of input tokens used per embeddings operation")
                 .with_boundaries(TOKEN_BUCKETS.to_vec())
                 .build(),
             extra_tokens: meter
@@ -91,7 +136,7 @@ impl GenAiMetrics {
                 .f64_histogram("rig.tool.duration")
                 .with_unit("s")
                 .with_description("Tool call duration")
-                .with_boundaries(DURATION_BUCKETS.to_vec())
+                .with_boundaries(RIG_DURATION_BUCKETS.to_vec())
                 .build(),
             requests: meter
                 .u64_counter("rig.model.request_count")
@@ -102,8 +147,34 @@ impl GenAiMetrics {
                 .f64_histogram("rig.model.request_duration")
                 .with_unit("s")
                 .with_description("Duration of each model request attempt (chat span)")
-                .with_boundaries(DURATION_BUCKETS.to_vec())
+                .with_boundaries(RIG_DURATION_BUCKETS.to_vec())
                 .build(),
+        }
+    }
+}
+
+impl GenAiMetrics {
+    /// The duration histogram for an operation, or none. `invoke_agent` and
+    /// `execute_tool` have none: the semconv says not to report one.
+    fn duration_for(&self, operation: &str) -> Option<&Histogram<f64>> {
+        match operation {
+            "invoke_agent" | "execute_tool" => None,
+            "chat" | "text_completion" | "generate_content" => Some(&self.inference_duration),
+            "embeddings" => Some(&self.embeddings_duration),
+            _ => Some(&self.operation_duration),
+        }
+    }
+
+    /// The input and output token histograms for an operation. Only model
+    /// calls have them; `embeddings` has no output histogram.
+    fn tokens_for(&self, operation: &str) -> (Option<&Histogram<u64>>, Option<&Histogram<u64>>) {
+        match operation {
+            "chat" | "text_completion" | "generate_content" => (
+                Some(&self.inference_input_tokens),
+                Some(&self.inference_output_tokens),
+            ),
+            "embeddings" => (Some(&self.embeddings_input_tokens), None),
+            _ => (None, None),
         }
     }
 }
@@ -191,24 +262,6 @@ impl Visit for Operation {
     }
 }
 
-/// Whether a `gen_ai.operation.name` is a model call: the operations rig-core
-/// emits for inference, embeddings and the other modalities. Token usage is
-/// recorded only for these. `invoke_agent` and `execute_tool` spans are not
-/// model calls.
-fn is_model_call(name: &str) -> bool {
-    matches!(
-        name,
-        "chat"
-            | "text_completion"
-            | "generate_content"
-            | "embeddings"
-            | "rerank"
-            | "transcription"
-            | "image_generation"
-            | "audio_generation"
-    )
-}
-
 /// The agent a span runs for: its own `gen_ai.agent.name`, or the nearest
 /// enclosing span that has one (a tool call inherits its agent this way).
 fn enclosing_agent<R>(span: &SpanRef<'_, R>) -> Option<String>
@@ -258,19 +311,18 @@ where
         };
         let elapsed = started.elapsed().as_secs_f64();
         let attributes = operation.attributes();
-        self.duration.record(elapsed, &attributes);
+        if let Some(duration) = self.duration_for(name) {
+            duration.record(elapsed, &attributes);
+        }
         // Token usage only from model calls. An `invoke_agent` span that Rig
         // creates carries the run's totals, which its chat spans already count.
-        if is_model_call(name) {
-            for (kind, count) in [
-                ("input", operation.input_tokens),
-                ("output", operation.output_tokens),
-            ] {
-                if let Some(count) = count {
-                    let mut attributes = attributes.clone();
-                    attributes.push(KeyValue::new("gen_ai.token.type", kind));
-                    self.tokens.record(count, &attributes);
-                }
+        let (input, output) = self.tokens_for(name);
+        for (histogram, count) in [
+            (input, operation.input_tokens),
+            (output, operation.output_tokens),
+        ] {
+            if let (Some(histogram), Some(count)) = (histogram, count) {
+                histogram.record(count, &attributes);
             }
         }
         // Attributes: the agent, the tool, and the error type on a
@@ -308,8 +360,9 @@ where
             "chat" => {
                 // Cached input and reasoning tokens are subsets of the chat
                 // span's input and output counts. They go under
-                // `rig.token.type`, not `gen_ai.token.type`: the spec revision
-                // checked has no value for them on `gen_ai.client.token.usage`. Only
+                // `rig.token.type`. The spec now defines them as counters,
+                // `gen_ai.client.inference.usage.*`, split by
+                // `gen_ai.token.modality`, which Rig does not report yet. Only
                 // chat spans carry them, so an agent span with the same totals
                 // does not record them twice.
                 for (kind, count) in [

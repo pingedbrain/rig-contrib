@@ -9,7 +9,7 @@ what a backend needs beyond the spans:
 | | |
 |---|---|
 | **Traces** | OTLP over HTTP to any collector (Jaeger, Grafana Tempo, Honeycomb, Langfuse, Phoenix, AWS CloudWatch), from the standard `OTEL_*` variables. |
-| **Metrics** | `gen_ai.client.operation.duration` and `gen_ai.client.token.usage`, with the semantic conventions' buckets, plus tool and model-request metrics (`rig.tool.*`, `rig.model.*`), read from Rig's spans: no agent code changes. |
+| **Metrics** | `gen_ai.client.inference.duration` and the `gen_ai.client.inference.operation.*_tokens` histograms, with the semantic conventions' names and buckets, plus tool and model-request metrics (`rig.tool.*`, `rig.model.*`), read from Rig's spans: no agent code changes. |
 | **Sessions** | `set_session` gives a span and everything under it a `session.id`, which travels as W3C baggage to the services it calls. |
 | **Across processes** | `inject` and `extract` carry `traceparent` and `baggage` in HTTP headers, so an agent calling another (A2A, MCP) makes one trace. |
 
@@ -88,9 +88,13 @@ subscriber to install yourself.
 
 | Name | Unit | Attributes | Source | Closest Strands name |
 |------|------|------------|--------|----------------------|
-| `gen_ai.client.operation.duration` | `s` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.tool.name`, `error.type` | Every GenAI span (`chat`, `execute_tool`, `invoke_agent`), duration of the span. OpenTelemetry GenAI semconv. | none |
-| `gen_ai.client.token.usage` | `{token}` | the same, plus `gen_ai.token.type` (`input` or `output`) | Token usage recorded on a model-call span (`chat`, `embeddings` and the other modality operations). Not on `invoke_agent` or `execute_tool`: their totals repeat the model calls'. OpenTelemetry GenAI semconv. | none |
-| `rig.token.usage` | `{token}` | the same, plus `rig.token.type` (`cache_read`, `cache_creation` or `reasoning`) | Cached input and reasoning tokens reported on a `chat` span. The spec revision checked ([gen-ai-token-metrics.md](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md), `main`, 2026-11-28) has no `gen_ai.token.type` value for them. They are subsets of the input and output counts (cached input is part of input, reasoning is part of output), so do not add them to `gen_ai.client.token.usage`. Not recorded when the provider reports none. | none |
+| `gen_ai.client.inference.duration` | `s` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `error.type` | `chat`, `text_completion` and `generate_content` spans, duration of the span. Buckets: the semconv's. OpenTelemetry GenAI semconv. | none |
+| `gen_ai.client.embeddings.duration` | `s` | the same | `embeddings` spans, duration of the span. OpenTelemetry GenAI semconv. | none |
+| `gen_ai.client.operation.duration` | `s` | the same, plus `gen_ai.tool.name` | Other GenAI spans (`rerank`, `transcription`, `image_generation`, `audio_generation`). Not `invoke_agent` or `execute_tool`: the semconv says not to report it for them. OpenTelemetry GenAI semconv. | none |
+| `gen_ai.client.inference.operation.input_tokens` | `{token}` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `error.type` | Input tokens of a `chat`, `text_completion` or `generate_content` span. Recorded on the model call only, not on `invoke_agent` (its totals repeat the model calls'). Per-operation distribution: do not sum it for totals. OpenTelemetry GenAI semconv. | none |
+| `gen_ai.client.inference.operation.output_tokens` | `{token}` | the same | Output tokens of a `chat`, `text_completion` or `generate_content` span. Same rules as the input histogram. OpenTelemetry GenAI semconv. | none |
+| `gen_ai.client.embeddings.operation.input_tokens` | `{token}` | the same | Input tokens of an `embeddings` span. OpenTelemetry GenAI semconv. | none |
+| `rig.token.usage` | `{token}` | the same, plus `rig.token.type` (`cache_read`, `cache_creation` or `reasoning`) | Cached input and reasoning tokens reported on a `chat` span. They are subsets of the input and output counts (cached input is part of input, reasoning is part of output), so do not add them to the input and output histograms. The semconv's cache and reasoning counters (`gen_ai.client.inference.usage.*`) need `gen_ai.token.modality`, which Rig does not report yet. Not recorded when the provider reports none. | none |
 | `rig.tool.call_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name` | One per `execute_tool` span, so denied and skipped calls count too. | `strands.tool.call_count` |
 | `rig.tool.success_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name` | `execute_tool` spans with `gen_ai.tool.call.outcome` `success`. | `strands.tool.success_count` |
 | `rig.tool.error_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name`, `error.type` | `execute_tool` spans with outcome `error`. `error.type` is `gen_ai.tool.error.type`. | `strands.tool.error_count` |

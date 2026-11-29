@@ -135,62 +135,71 @@ async fn an_agent_run_exports_its_spans_under_the_agentcore_scope() {
 }
 
 #[tokio::test]
-async fn model_and_tool_calls_become_genai_metrics() {
+async fn model_calls_become_genai_metrics_under_their_spec_names() {
     let captured = capture(run_agent).await;
-    let resource_metrics = captured.metrics.get_finished_metrics().unwrap();
-    let last = resource_metrics.last().expect("metrics exported");
+    let points = points(&captured);
+    let chat = [("gen_ai.operation.name", "chat")];
 
-    let mut durations = Vec::new();
-    let mut tokens = Vec::new();
-    for scope in last.scope_metrics() {
-        assert_eq!(scope.scope().name(), SCOPE);
-        for metric in scope.metrics() {
-            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
-                if let AggregatedMetrics::U64(MetricData::Histogram(histogram)) = metric.data() {
-                    for point in histogram.data_points() {
-                        let kind = point
-                            .attributes()
-                            .find(|kv| kv.key.as_str() == "gen_ai.token.type")
-                            .map(|kv| kv.value.to_string());
-                        tokens.push((metric.name().to_owned(), kind, point.sum()));
-                    }
-                }
-                continue;
-            };
-            for point in histogram.data_points() {
-                let name = point
-                    .attributes()
-                    .find(|kv| kv.key.as_str() == "gen_ai.operation.name")
-                    .map(|kv| kv.value.to_string());
-                durations.push((metric.name().to_owned(), name, point.count()));
-            }
+    // Two chat spans: two inference durations, in one point.
+    let durations: u64 = find(&points, "gen_ai.client.inference.duration", &chat)
+        .iter()
+        .map(|p| p.value)
+        .sum();
+    assert_eq!(durations, 2, "{points:#?}");
+
+    // Input and output tokens of the two model calls: 30 + 50 and 5 + 2.
+    let sums = histogram_sums(&captured);
+    let total = |metric: &str| -> u64 {
+        sums.iter()
+            .filter(|(name, _, _)| name == metric)
+            .map(|(_, _, sum)| *sum)
+            .sum()
+    };
+    assert_eq!(
+        total("gen_ai.client.inference.operation.input_tokens"),
+        80,
+        "{sums:#?}"
+    );
+    assert_eq!(
+        total("gen_ai.client.inference.operation.output_tokens"),
+        7,
+        "{sums:#?}"
+    );
+}
+
+#[tokio::test]
+async fn invoke_agent_and_execute_tool_record_no_duration() {
+    let captured = capture(run_agent).await;
+    let points = points(&captured);
+
+    // Both spans are exported, so the check is not vacuous.
+    for operation_name in ["invoke_agent", "execute_tool"] {
+        assert!(
+            captured
+                .spans
+                .iter()
+                .any(|span| operation(span).as_deref() == Some(operation_name)),
+            "{operation_name} is exported"
+        );
+    }
+    assert!(!find(&points, "gen_ai.client.inference.duration", &[]).is_empty());
+
+    // No GenAI duration point is labelled with either operation.
+    for p in points
+        .iter()
+        .filter(|p| p.name.starts_with("gen_ai.") && p.name.ends_with(".duration"))
+    {
+        for operation_name in ["invoke_agent", "execute_tool"] {
+            assert!(
+                !p.attributes.contains(&(
+                    "gen_ai.operation.name".to_owned(),
+                    operation_name.to_owned()
+                )),
+                "{} records {operation_name}: {points:#?}",
+                p.name
+            );
         }
     }
-
-    assert!(
-        durations.contains(&(
-            "gen_ai.client.operation.duration".into(),
-            Some("chat".into()),
-            2
-        )),
-        "{durations:?}"
-    );
-    assert!(
-        durations.contains(&(
-            "gen_ai.client.operation.duration".into(),
-            Some("execute_tool".into()),
-            1
-        )),
-        "{durations:?}"
-    );
-    assert!(
-        tokens.contains(&("gen_ai.client.token.usage".into(), Some("input".into()), 80)),
-        "{tokens:?}"
-    );
-    assert!(
-        tokens.contains(&("gen_ai.client.token.usage".into(), Some("output".into()), 7)),
-        "{tokens:?}"
-    );
 }
 
 #[tokio::test]
@@ -533,9 +542,16 @@ async fn tool_calls_and_model_requests_become_rig_metrics() {
         ("s", 3)
     );
 
-    // The existing metrics are still there, unchanged.
-    assert!(!find(&points, "gen_ai.client.operation.duration", &[]).is_empty());
-    assert!(!find(&points, "gen_ai.client.token.usage", &[]).is_empty());
+    // The GenAI metrics are still there, under their spec names.
+    assert!(!find(&points, "gen_ai.client.inference.duration", &[]).is_empty());
+    assert!(
+        !find(
+            &points,
+            "gen_ai.client.inference.operation.input_tokens",
+            &[]
+        )
+        .is_empty()
+    );
 }
 
 /// Usage with cached input, cache creation and reasoning tokens reported.
@@ -606,7 +622,7 @@ async fn cache_and_reasoning_tokens_become_rig_token_usage() {
         "{sums:#?}"
     );
 
-    // One point per kind, and nothing under gen_ai.token.type for these.
+    // One point per kind, and none on the GenAI token histograms.
     for (name, expected) in [("cache_read", 20), ("cache_creation", 10), ("reasoning", 1)] {
         let found: Vec<u64> = sums
             .iter()
@@ -618,28 +634,27 @@ async fn cache_and_reasoning_tokens_become_rig_token_usage() {
         assert_eq!(found, [expected], "{name}: {sums:#?}");
     }
     assert!(
-        !sums.iter().any(
-            |(_, attrs, _)| attrs.iter().any(|(k, v)| k == "gen_ai.token.type"
-                && ["cache_read", "cache_creation", "reasoning"].contains(&v.as_str()))
-        ),
+        !sums
+            .iter()
+            .any(|(metric, attrs, _)| metric.starts_with("gen_ai.client.")
+                && attrs.iter().any(|(k, _)| k == "rig.token.type")),
         "{sums:#?}"
     );
 
     // The input and output records are unchanged: the cached and reasoning
     // tokens are not added to them. The chat spans only: `invoke_agent`
     // carries the same totals again.
-    let chat_total = |token_type: &str| -> u64 {
+    let total = |metric: &str| -> u64 {
         sums.iter()
-            .filter(|(metric, attrs, _)| {
-                metric == "gen_ai.client.token.usage"
-                    && attrs.contains(&chat)
-                    && attrs.contains(&("gen_ai.token.type".to_owned(), token_type.to_owned()))
-            })
+            .filter(|(name, attrs, _)| name == metric && attrs.contains(&chat))
             .map(|(_, _, sum)| *sum)
             .sum()
     };
     assert_eq!(
-        (chat_total("input"), chat_total("output")),
+        (
+            total("gen_ai.client.inference.operation.input_tokens"),
+            total("gen_ai.client.inference.operation.output_tokens")
+        ),
         (80, 7),
         "{sums:#?}"
     );
@@ -661,19 +676,28 @@ async fn a_span_without_cache_or_reasoning_tokens_records_none() {
     let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
     let token_points: Vec<_> = sums
         .iter()
-        .filter(|(metric, attrs, _)| metric == "gen_ai.client.token.usage" && attrs.contains(&chat))
+        .filter(|(metric, attrs, _)| {
+            metric == "gen_ai.client.inference.operation.input_tokens" && attrs.contains(&chat)
+        })
         .collect();
-    assert_eq!(token_points.len(), 2, "{sums:#?}");
+    assert_eq!(token_points.len(), 1, "{sums:#?}");
+    let output_points = sums
+        .iter()
+        .filter(|(metric, attrs, _)| {
+            metric == "gen_ai.client.inference.operation.output_tokens" && attrs.contains(&chat)
+        })
+        .count();
+    assert_eq!(output_points, 1, "{sums:#?}");
 }
 
-/// Token usage is counted once per model call: the `gen_ai.client.token.usage`
-/// points are all `chat` points, and their input and output sums are the
-/// model's usage (80 and 7 for `run_agent`), not the run's totals repeated.
+/// Token usage is counted once per model call: the token histograms are
+/// `chat` points only, and their input and output sums are the model's usage
+/// (80 and 7 for `run_agent`), not the run's totals repeated.
 fn assert_token_usage_counts_model_calls_once(captured: &Captured) {
     let sums = histogram_sums(captured);
     let tokens: Vec<_> = sums
         .iter()
-        .filter(|(metric, _, _)| metric == "gen_ai.client.token.usage")
+        .filter(|(metric, _, _)| metric.starts_with("gen_ai.client."))
         .collect();
     assert!(!tokens.is_empty(), "{sums:#?}");
     let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
@@ -681,16 +705,21 @@ fn assert_token_usage_counts_model_calls_once(captured: &Captured) {
         tokens.iter().all(|(_, attrs, _)| attrs.contains(&chat)),
         "{sums:#?}"
     );
-    let total = |token_type: &str| -> u64 {
+    let total = |metric: &str| -> u64 {
         tokens
             .iter()
-            .filter(|(_, attrs, _)| {
-                attrs.contains(&("gen_ai.token.type".to_owned(), token_type.to_owned()))
-            })
+            .filter(|(name, _, _)| name == metric)
             .map(|(_, _, sum)| *sum)
             .sum()
     };
-    assert_eq!((total("input"), total("output")), (80, 7), "{sums:#?}");
+    assert_eq!(
+        (
+            total("gen_ai.client.inference.operation.input_tokens"),
+            total("gen_ai.client.inference.operation.output_tokens")
+        ),
+        (80, 7),
+        "{sums:#?}"
+    );
 }
 
 #[tokio::test]

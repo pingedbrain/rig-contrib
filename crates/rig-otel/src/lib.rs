@@ -9,8 +9,9 @@
 //! - **Traces** over OTLP, to any collector (Jaeger, Grafana Tempo,
 //!   Honeycomb, Langfuse, Phoenix, AWS CloudWatch), configured by the standard
 //!   `OTEL_*` variables.
-//! - **Metrics**: `gen_ai.client.operation.duration`,
-//!   `gen_ai.client.token.usage` and tool and model-request metrics
+//! - **Metrics**: `gen_ai.client.inference.duration` and the token histograms
+//!   `gen_ai.client.inference.operation.*_tokens`, with the semantic
+//!   conventions' names and buckets, and tool and model-request metrics
 //!   (`rig.tool.*`, `rig.model.*`), read from Rig's spans, so no agent code
 //!   changes.
 //! - **Sessions**: [`set_session`] gives a span and everything under it a
