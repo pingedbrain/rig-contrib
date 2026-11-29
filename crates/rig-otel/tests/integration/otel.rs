@@ -168,26 +168,38 @@ async fn model_calls_become_genai_metrics_under_their_spec_names() {
 }
 
 #[tokio::test]
-async fn invoke_agent_and_execute_tool_record_no_duration() {
+async fn invoke_agent_and_execute_tool_use_their_dedicated_durations() {
     let captured = capture(run_agent).await;
     let points = points(&captured);
 
-    // Both spans are exported, so the check is not vacuous.
-    for operation_name in ["invoke_agent", "execute_tool"] {
-        assert!(
-            captured
-                .spans
-                .iter()
-                .any(|span| operation(span).as_deref() == Some(operation_name)),
-            "{operation_name} is exported"
-        );
-    }
-    assert!(!find(&points, "gen_ai.client.inference.duration", &[]).is_empty());
+    // The run is in-process: gen_ai.invoke_agent.duration, one point, with the agent.
+    let run = find(
+        &points,
+        "gen_ai.invoke_agent.duration",
+        &[("gen_ai.operation.name", "invoke_agent")],
+    );
+    assert_eq!(run.len(), 1, "{points:#?}");
+    assert_eq!((run[0].unit.as_str(), run[0].value), ("s", 1));
+    assert!(
+        run[0]
+            .attributes
+            .contains(&("gen_ai.agent.name".to_owned(), "calculator".to_owned())),
+        "{:?}",
+        run[0]
+    );
 
-    // No GenAI duration point is labelled with either operation.
+    // The tool call: gen_ai.execute_tool.duration, one point for `add`.
+    let tool = find(
+        &points,
+        "gen_ai.execute_tool.duration",
+        &[("gen_ai.tool.name", "add")],
+    );
+    assert_eq!((tool.len(), tool[0].value), (1, 1), "{points:#?}");
+
+    // The generic metric is not used for either operation.
     for p in points
         .iter()
-        .filter(|p| p.name.starts_with("gen_ai.") && p.name.ends_with(".duration"))
+        .filter(|p| p.name == "gen_ai.client.operation.duration")
     {
         for operation_name in ["invoke_agent", "execute_tool"] {
             assert!(
@@ -195,11 +207,76 @@ async fn invoke_agent_and_execute_tool_record_no_duration() {
                     "gen_ai.operation.name".to_owned(),
                     operation_name.to_owned()
                 )),
-                "{} records {operation_name}: {points:#?}",
-                p.name
+                "{operation_name}: {points:#?}"
             );
         }
     }
+}
+
+#[tokio::test]
+async fn model_calls_record_usage_counters_with_unknown_modality() {
+    let captured = capture(run_agent).await;
+    let points = points(&captured);
+
+    // Totals from the counters: 80 input and 7 output, on chat spans only.
+    for (name, expected) in [
+        ("gen_ai.client.inference.usage.input_tokens", 80),
+        ("gen_ai.client.inference.usage.output_tokens", 7),
+    ] {
+        let found = find(&points, name, &[("gen_ai.operation.name", "chat")]);
+        assert!(!found.is_empty(), "{name}: {points:#?}");
+        assert!(
+            found.iter().all(|p| p
+                .attributes
+                .contains(&("gen_ai.token.modality".to_owned(), "unknown".to_owned()))),
+            "{name}: {points:#?}"
+        );
+        let total: u64 = found.iter().map(|p| p.value).sum();
+        assert_eq!(total, expected, "{name}: {points:#?}");
+    }
+    assert!(
+        find(
+            &points,
+            "gen_ai.client.inference.usage.input_tokens",
+            &[("gen_ai.operation.name", "invoke_agent")]
+        )
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_model_call_without_usage_records_zero_tokens() {
+    let captured = capture(|| async {
+        // A model call that failed before any usage came back.
+        let span = tracing::info_span!(
+            "chat",
+            gen_ai.operation.name = "chat",
+            gen_ai.provider.name = "mock",
+            error.type = "timeout"
+        );
+        drop(span);
+    })
+    .await;
+    let sums = histogram_sums(&captured);
+    let zero_on_failure = |metric: &str| {
+        sums.iter().any(|(name, attrs, sum)| {
+            name == metric
+                && *sum == 0
+                && attrs.contains(&("error.type".to_owned(), "timeout".to_owned()))
+        })
+    };
+    assert!(
+        zero_on_failure("gen_ai.client.inference.operation.input_tokens"),
+        "{sums:#?}"
+    );
+    assert!(
+        zero_on_failure("gen_ai.client.inference.operation.output_tokens"),
+        "{sums:#?}"
+    );
+
+    // Zero is not a usage contribution: the counters record nothing.
+    let points = points(&captured);
+    assert!(find(&points, "gen_ai.client.inference.usage.input_tokens", &[]).is_empty());
 }
 
 #[tokio::test]

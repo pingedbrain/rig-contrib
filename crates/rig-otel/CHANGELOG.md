@@ -2,12 +2,22 @@
 
 ## Unreleased
 
-- Breaking: `gen_ai.client.operation.duration` on `chat`, `text_completion` and `generate_content` spans is now `gen_ai.client.inference.duration`. Embeddings spans use `gen_ai.client.embeddings.duration`. Other operations keep `gen_ai.client.operation.duration`. Migration: rename the metric in dashboards and alerts.
-- Breaking: duration buckets are the semconv's `[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]` seconds, not the old 0.01 to 81.92 s set. Migration: histogram quantiles shift; re-baseline alerts.
-- Breaking: no GenAI duration for `invoke_agent` and `execute_tool` spans. The semconv says not to report one for them. Migration: drop panels that filter on those operations. Tool timing stays in `rig.tool.duration`.
-- Breaking: `gen_ai.client.token.usage` is replaced by `gen_ai.client.inference.operation.input_tokens` and `gen_ai.client.inference.operation.output_tokens` (`chat`, `text_completion`, `generate_content`), and `gen_ai.client.embeddings.operation.input_tokens` (`embeddings`, input only). The `gen_ai.token.type` attribute is gone; input and output are separate metrics. Migration: sum `gen_ai.client.token.usage` where `gen_ai.token.type` is `input` and read the first metric; same for `output`. Embeddings output tokens are no longer recorded, and `rerank`, `transcription`, `image_generation` and `audio_generation` record no token metric (the semconv has no name for them yet).
-- Breaking: the histograms are per-operation distributions. Do not sum them for total usage; the semconv's total-usage counters (`gen_ai.client.inference.usage.*`, with `gen_ai.token.modality`) are not emitted yet.
-- `rig.token.usage` is unchanged. Its note now says the semconv's cache and reasoning counters need `gen_ai.token.modality`, which Rig does not report yet.
+- Breaking: metric names, old to new. Migration: rename in dashboards and alerts.
+  - `gen_ai.client.operation.duration` on `chat`, `text_completion`, `generate_content` -> `gen_ai.client.inference.duration`.
+  - `gen_ai.client.operation.duration` on `embeddings` -> `gen_ai.client.embeddings.duration`.
+  - `gen_ai.client.operation.duration` on `invoke_agent` -> `gen_ai.invoke_agent.duration` (one point per run).
+  - `gen_ai.client.operation.duration` on `execute_tool` -> `gen_ai.execute_tool.duration` (one point per tool call).
+  - `gen_ai.client.operation.duration` on `retrieval` -> removed (the semconv says not to report it there). It stays on `rerank`, `transcription`, `image_generation` and `audio_generation`.
+  - `gen_ai.client.token.usage` with `gen_ai.token.type` `input`, on `chat`, `text_completion`, `generate_content` -> `gen_ai.client.inference.operation.input_tokens` (per-operation histogram) and `gen_ai.client.inference.usage.input_tokens` (counter, use this for totals).
+  - `gen_ai.client.token.usage` with `gen_ai.token.type` `output`, on `chat`, `text_completion`, `generate_content` -> `gen_ai.client.inference.operation.output_tokens` and `gen_ai.client.inference.usage.output_tokens`.
+  - `gen_ai.client.token.usage` with `gen_ai.token.type` `input`, on `embeddings` -> `gen_ai.client.embeddings.operation.input_tokens`.
+  - `gen_ai.client.token.usage` with `gen_ai.token.type` `output`, on `embeddings` -> removed.
+  - `gen_ai.client.token.usage` on `rerank`, `transcription`, `image_generation`, `audio_generation` -> removed; the semconv has no name for them yet.
+  - `gen_ai.token.type` attribute -> removed. `gen_ai.token.modality` is added to the usage counters, with value `unknown` (Rig does not know the modality of the tokens).
+- Breaking: the `gen_ai.*` duration histograms use the semconv's buckets. Generic and inference durations: `0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60` seconds (was 0.01 to 81.92 s, exponential). `gen_ai.invoke_agent.duration`: `0.1` to `86400` seconds. Migration: quantiles shift; re-baseline alerts. The `rig.*` duration metrics keep their buckets.
+- Breaking: the token histograms record `0` for a model call whose provider reported no usage, failed calls included (the semconv's rule). Their counts rise for those calls. The usage counters record positive counts only.
+- Migration for totals: sum `gen_ai.client.inference.usage.input_tokens` and `...output_tokens`, not the histograms. The histograms are per-operation distributions; do not sum them.
+- `rig.token.usage` is unchanged. Its note says the semconv's cache and reasoning counters need `gen_ai.token.modality`, which Rig does not report yet.
 
 ## 0.47.6 (2026-11-28)
 
