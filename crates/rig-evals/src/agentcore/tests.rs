@@ -411,3 +411,10 @@ fn the_evaluator_builder_keeps_its_timing_and_log_group() {
         Some("/aws/bedrock-agentcore/runtimes/x-DEFAULT")
     );
 }
+
+#[test]
+fn the_evaluator_cutoff_is_its_threshold() {
+    let evaluator = empty_logs(0).evaluator("Builtin.Correctness");
+    assert_eq!(evaluator.pass_cutoff(), Some(0.5));
+    assert_eq!(evaluator.threshold(0.8).pass_cutoff(), Some(0.8));
+}

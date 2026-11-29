@@ -158,10 +158,10 @@ impl Experiment {
             .instrument(span.clone())
             .await;
         trials.sort_by_key(|(index, result)| (*index, result.trial.repetition));
-        let evaluators: Vec<String> = self
+        let evaluators: Vec<(String, Option<f64>)> = self
             .evaluators
             .iter()
-            .map(|e| e.name().to_owned())
+            .map(|e| (e.name().to_owned(), e.pass_cutoff()))
             .collect();
         let report = Report::new(
             self.name.clone(),
