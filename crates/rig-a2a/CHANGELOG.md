@@ -2,6 +2,11 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- `A2aServer::extension` and `RemoteAgentBuilder::extension` ignore a URI that is already added. The card lists it once, and the client sends it once. The first declaration is kept.
+- Note for 0.47.6: since that release, a request refused by the bearer guard (401) or the `allowed_hosts` check (403) does not echo activated extensions in the `A2A-Extensions` response header (#80). Its changelog did not say so.
+
 ## 0.47.6 (2026-11-28)
 
 - Added `A2aServer::extension(extension)`, which declares an A2A extension in the card's `capabilities.extensions`. The SDK refuses a request that does not activate a `required` extension, and the server echoes the activated extensions it declares in the `A2A-Extensions` response header. Unset, the card omits `extensions`.
