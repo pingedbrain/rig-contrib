@@ -263,14 +263,20 @@ impl<S: TaskStore> A2aServer<S> {
     /// echoes the activated extensions it declares in the response's
     /// `A2A-Extensions` header. The agent run does not see the activation.
     ///
-    /// Call it once per extension. Unset, the card omits `extensions`.
+    /// Adding a URI that is already declared is ignored. The first declaration
+    /// is kept, and the card keeps the order of the first declarations.
+    ///
+    /// Unset, the card omits `extensions`.
     #[must_use]
     pub fn extension(mut self, extension: AgentExtension) -> Self {
-        self.card
+        let declared = self
+            .card
             .capabilities
             .extensions
-            .get_or_insert_with(Vec::new)
-            .push(extension);
+            .get_or_insert_with(Vec::new);
+        if !declared.iter().any(|known| known.uri == extension.uri) {
+            declared.push(extension);
+        }
         self
     }
 
