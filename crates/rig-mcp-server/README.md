@@ -8,6 +8,16 @@ Rust SDK, [`rmcp`](https://crates.io/crates/rmcp).
 Rig ships an MCP *client* (`rig-rmcp`, Rig agents using MCP tools). This crate is the
 other direction: Rig agents *as* MCP tools.
 
+Dependencies for the first example:
+
+```toml
+[dependencies]
+rig-mcp-server = "0.47"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
 ```rust
 use rig_agent::Agent;
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
