@@ -504,10 +504,24 @@ pub(crate) fn activated_extensions(
     name: &HeaderName,
     declared: &[String],
 ) -> Vec<String> {
-    let mut activated: Vec<String> = headers
-        .get_all(name)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
+    activated_in(
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+        declared,
+    )
+}
+
+/// The URIs in the header `values` (each comma-separated) that `declared` holds,
+/// sorted and without repeats. The HTTP surfaces and the executor both read
+/// activation through this, so they cannot drift apart.
+pub(crate) fn activated_in<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    declared: &[String],
+) -> Vec<String> {
+    let mut activated: Vec<String> = values
+        .into_iter()
         .flat_map(|value| value.split(','))
         .map(str::trim)
         .filter(|uri| declared.iter().any(|d| d.as_str() == *uri))
