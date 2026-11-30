@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.8 (2026-11-30)
 
 - Docs: the first example lists its dependencies (`rig-otel`, `tracing`, `tracing-opentelemetry`, `http`).
 

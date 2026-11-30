@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.8 (2026-11-30)
 
 - The `a2a_serve` example reads `RIG_MODEL` (or `OPENROUTER_MODEL`) like `remote_tool`, including `opencode-go/<model>`. OpenAI with `OPENAI_API_KEY` stays the fallback when neither is set.
 - Internal: the activated-extensions filter for HTTP requests and for the executor is one helper. No change in behavior.
