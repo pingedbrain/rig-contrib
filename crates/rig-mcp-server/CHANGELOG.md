@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Docs: the first example lists its dependencies (`rig-mcp-server`, `schemars`, `serde` with `derive`, `serde_json`).
+
 ## 0.47.7 (2026-11-29)
 
 - No changes; released with the other crates.

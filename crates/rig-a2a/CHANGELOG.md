@@ -6,6 +6,7 @@ Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
 - The `a2a_serve` example reads `RIG_MODEL` (or `OPENROUTER_MODEL`) like `remote_tool`, including `opencode-go/<model>`. OpenAI with `OPENAI_API_KEY` stays the fallback when neither is set.
 - Internal: the activated-extensions filter for HTTP requests and for the executor is one helper. No change in behavior.
+- Docs: the first `serve` example calls `rig_a2a::axum::serve`, so it needs no separate `axum` dependency. The extended agent card section says that a `required` extension must be activated to read it, with `-32008` otherwise.
 
 ## 0.47.7 (2026-11-29)
 

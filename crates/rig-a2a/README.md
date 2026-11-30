@@ -23,7 +23,7 @@ const URL: &str = "http://127.0.0.1:3000";
 async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
     let app = A2aServer::new(agent, URL).into_router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
-    axum::serve(listener, app).await?;
+    rig_a2a::axum::serve(listener, app).await?;
     Ok(())
 }
 ```
@@ -326,7 +326,9 @@ With the token, a client gets the card from `GetExtendedAgentCard` on the JSON-R
 binding or from `GET {url}/rest/extendedAgentCard`. Without it the call gets HTTP 401.
 The public card then says `capabilities.extendedAgentCard: true`. Without a bearer
 token the extended card stays off and an error is logged. It is never served to
-callers without the token. The v0.3 surface has no extended card.
+callers without the token. The v0.3 surface has no extended card. A `required`
+extension must be activated to read it, even with the token; otherwise the call is
+refused with `-32008` (see Agent extensions).
 
 ## Agent extensions
 

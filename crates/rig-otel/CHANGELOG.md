@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Docs: the first example lists its dependencies (`rig-otel`, `tracing`, `tracing-opentelemetry`, `http`).
+
 ## 0.47.7 (2026-11-29)
 
 - No changes; released with the other crates.
