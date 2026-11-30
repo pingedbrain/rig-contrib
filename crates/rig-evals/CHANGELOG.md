@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.47.8 (2026-11-30)
+
+- No changes; released with the other crates.
+
 ## 0.47.7 (2026-11-29)
 
 - Reports: an `LlmJudge` or `AgentCoreEvaluator` shows its pass cutoff (its threshold) as a "Pass cutoff" column in Markdown, and as `pass_cutoff` in each evaluator's JSON summary. The column appears only when an evaluator has a cutoff, and the JSON field is left out otherwise. `Evaluator::pass_cutoff` is a new provided method that returns `None` by default.

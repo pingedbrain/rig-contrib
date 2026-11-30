@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## 0.47.8 (2026-11-30)
+
+- No changes; released with the other crates.
+
 ## 0.47.7 (2026-11-29)
 
 - No changes; released with the other crates.
