@@ -57,8 +57,11 @@ const TOKEN_BUCKETS: [f64; 14] = [
 /// provider reported none) and `gen_ai.client.inference.usage.{input,output}_tokens`
 /// (positive counts only, `gen_ai.token.modality` `unknown`). `embeddings` goes
 /// to `gen_ai.client.embeddings.operation.input_tokens`. An `invoke_agent`
-/// span's totals repeat the model calls', so it records none. Cached input and
-/// reasoning tokens go to `rig.token.usage`, by `rig.token.type`.
+/// span's totals repeat the model calls', so it records none. Cached input
+/// (read and write) and reasoning tokens go to
+/// `gen_ai.client.inference.usage.{cache_read,cache_write}.input_tokens` (with
+/// `gen_ai.token.modality` `unknown`) and
+/// `gen_ai.client.inference.usage.reasoning.output_tokens`, positive counts only.
 ///
 /// Also derives tool and model-request metrics from the same spans:
 /// `execute_tool` spans give the tool counts, durations and errors, and
@@ -76,7 +79,9 @@ pub(crate) struct GenAiMetrics {
     embeddings_input_tokens: Histogram<u64>,
     usage_input_tokens: Counter<u64>,
     usage_output_tokens: Counter<u64>,
-    extra_tokens: Histogram<u64>,
+    usage_cache_read_tokens: Counter<u64>,
+    usage_cache_write_tokens: Counter<u64>,
+    usage_reasoning_tokens: Counter<u64>,
     tool_calls: Counter<u64>,
     tool_successes: Counter<u64>,
     tool_errors: Counter<u64>,
@@ -148,13 +153,22 @@ impl GenAiMetrics {
                 .with_description("The number of input tokens used per embeddings operation")
                 .with_boundaries(TOKEN_BUCKETS.to_vec())
                 .build(),
-            extra_tokens: meter
-                .u64_histogram("rig.token.usage")
+            usage_cache_read_tokens: meter
+                .u64_counter("gen_ai.client.inference.usage.cache_read.input_tokens")
+                .with_unit("{token}")
+                .with_description("The number of input tokens served from a provider-managed cache")
+                .build(),
+            usage_cache_write_tokens: meter
+                .u64_counter("gen_ai.client.inference.usage.cache_write.input_tokens")
+                .with_unit("{token}")
+                .with_description("The number of input tokens written to a provider-managed cache")
+                .build(),
+            usage_reasoning_tokens: meter
+                .u64_counter("gen_ai.client.inference.usage.reasoning.output_tokens")
                 .with_unit("{token}")
                 .with_description(
-                    "Cached input and reasoning tokens, by rig.token.type. Subsets of the input and output tokens, not added to them",
+                    "The number of output tokens used for reasoning (e.g. chain-of-thought, extended thinking)",
                 )
-                .with_boundaries(TOKEN_BUCKETS.to_vec())
                 .build(),
             tool_calls: meter
                 .u64_counter("rig.tool.call_count")
@@ -370,6 +384,8 @@ where
         }
         // Usage counters: positive contributions only. Rig does not know the
         // modality of the tokens, so it reports `unknown`.
+        // Cache counters are subsets of the input count and reasoning of the
+        // output count; none is added to them. Reasoning has no modality.
         if matches!(
             name.as_str(),
             "chat" | "text_completion" | "generate_content"
@@ -379,10 +395,18 @@ where
             for (counter, count) in [
                 (&self.usage_input_tokens, operation.input_tokens),
                 (&self.usage_output_tokens, operation.output_tokens),
+                (&self.usage_cache_read_tokens, operation.cache_read_tokens),
+                (
+                    &self.usage_cache_write_tokens,
+                    operation.cache_creation_tokens,
+                ),
             ] {
                 if let Some(count) = count.filter(|count| *count > 0) {
                     counter.add(count, &usage);
                 }
+            }
+            if let Some(count) = operation.reasoning_tokens.filter(|count| *count > 0) {
+                self.usage_reasoning_tokens.add(count, &attributes);
             }
         }
         // Attributes: the agent, the tool, and the error type on a
@@ -424,24 +448,6 @@ where
             // One `chat` span per model request attempt (retries and hook-rejected
             // turns included).
             "chat" => {
-                // Cached input and reasoning tokens are subsets of the chat
-                // span's input and output counts. They go under
-                // `rig.token.type`. The spec now defines them as counters,
-                // `gen_ai.client.inference.usage.*`, split by
-                // `gen_ai.token.modality`, which Rig does not report yet. Only
-                // chat spans carry them, so an agent span with the same totals
-                // does not record them twice.
-                for (kind, count) in [
-                    ("cache_read", operation.cache_read_tokens),
-                    ("cache_creation", operation.cache_creation_tokens),
-                    ("reasoning", operation.reasoning_tokens),
-                ] {
-                    if let Some(count) = count {
-                        let mut attributes = attributes.clone();
-                        attributes.push(KeyValue::new("rig.token.type", kind));
-                        self.extra_tokens.record(count, &attributes);
-                    }
-                }
                 self.requests.add(1, &labels);
                 self.request_duration.record(elapsed, &labels);
             }

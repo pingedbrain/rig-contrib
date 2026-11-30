@@ -17,7 +17,7 @@
 - Breaking: the `gen_ai.*` duration histograms use the semconv's buckets. Generic and inference durations: `0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60` seconds (was 0.01 to 81.92 s, exponential). `gen_ai.invoke_agent.duration`: `0.1` to `86400` seconds. Migration: quantiles shift; re-baseline alerts. The `rig.*` duration metrics keep their buckets.
 - Breaking: the token histograms record `0` for a model call whose provider reported no usage, failed calls included (the semconv's rule). Their counts rise for those calls. The usage counters record positive counts only.
 - Migration for totals: sum `gen_ai.client.inference.usage.input_tokens` and `...output_tokens`, not the histograms. The histograms are per-operation distributions; do not sum them.
-- `rig.token.usage` is unchanged. Its note says the semconv's cache and reasoning counters need `gen_ai.token.modality`, which Rig does not report yet.
+- Breaking: `rig.token.usage` is removed. Migration: `rig.token.usage` with `rig.token.type` `cache_read` -> `gen_ai.client.inference.usage.cache_read.input_tokens`; `cache_creation` -> `gen_ai.client.inference.usage.cache_write.input_tokens`; `reasoning` -> `gen_ai.client.inference.usage.reasoning.output_tokens`. The new counters are positive counts from `chat`, `text_completion` and `generate_content` spans. The cache counters carry `gen_ai.token.modality` `unknown`; the reasoning counter has no modality, as the semconv defines none. They are subsets of the input and output counters, not added to them.
 
 ## 0.47.7 (2026-11-29)
 

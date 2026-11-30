@@ -677,63 +677,51 @@ fn histogram_sums(captured: &Captured) -> Vec<(String, Vec<(String, String)>, u6
 }
 
 #[tokio::test]
-async fn cache_and_reasoning_tokens_become_rig_token_usage() {
+async fn cache_and_reasoning_tokens_become_usage_counters() {
     let captured = capture(run_with_cached_tokens).await;
-    let sums = histogram_sums(&captured);
-    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
-    let kind = |name: &str| ("rig.token.type".to_owned(), name.to_owned());
-
-    // Exactly three points, all from the chat span that reported them: none
-    // from invoke_agent, which carries the same totals.
-    let extra: Vec<_> = sums
-        .iter()
-        .filter(|(metric, _, _)| metric == "rig.token.usage")
-        .collect();
-    assert_eq!(extra.len(), 3, "{sums:#?}");
-    assert!(
-        extra.iter().all(|(_, attrs, _)| attrs.contains(&chat)
-            && !attrs.contains(&(
-                "gen_ai.operation.name".to_owned(),
-                "invoke_agent".to_owned()
-            ))),
-        "{sums:#?}"
-    );
-
-    // One point per kind, and none on the GenAI token histograms.
-    for (name, expected) in [("cache_read", 20), ("cache_creation", 10), ("reasoning", 1)] {
-        let found: Vec<u64> = sums
-            .iter()
-            .filter(|(metric, attrs, _)| {
-                metric == "rig.token.usage" && attrs.contains(&chat) && attrs.contains(&kind(name))
-            })
-            .map(|(_, _, sum)| *sum)
-            .collect();
-        assert_eq!(found, [expected], "{name}: {sums:#?}");
-    }
-    assert!(
-        !sums
-            .iter()
-            .any(|(metric, attrs, _)| metric.starts_with("gen_ai.client.")
-                && attrs.iter().any(|(k, _)| k == "rig.token.type")),
-        "{sums:#?}"
-    );
-
-    // The input and output records are unchanged: the cached and reasoning
-    // tokens are not added to them. The chat spans only: `invoke_agent`
-    // carries the same totals again.
-    let total = |metric: &str| -> u64 {
-        sums.iter()
-            .filter(|(name, attrs, _)| name == metric && attrs.contains(&chat))
-            .map(|(_, _, sum)| *sum)
-            .sum()
+    let found = points(&captured);
+    let chat = ("gen_ai.operation.name", "chat");
+    let unknown = ("gen_ai.token.modality", "unknown");
+    let total = |name: &str, attrs: &[(&str, &str)]| -> u64 {
+        find(&found, name, attrs).iter().map(|p| p.value).sum()
     };
+
+    // Cache counters carry the modality, reasoning does not. Each is one
+    // point from the chat span that reported it, none from invoke_agent,
+    // which carries the same totals.
+    let cache_read = "gen_ai.client.inference.usage.cache_read.input_tokens";
+    let cache_write = "gen_ai.client.inference.usage.cache_write.input_tokens";
+    let reasoning = "gen_ai.client.inference.usage.reasoning.output_tokens";
+    assert_eq!(total(cache_read, &[chat, unknown]), 20, "{found:#?}");
+    assert_eq!(total(cache_write, &[chat, unknown]), 10, "{found:#?}");
+    assert_eq!(total(reasoning, &[chat]), 1, "{found:#?}");
+    assert_eq!(find(&found, reasoning, &[unknown]).len(), 0, "{found:#?}");
     assert_eq!(
-        (
-            total("gen_ai.client.inference.operation.input_tokens"),
-            total("gen_ai.client.inference.operation.output_tokens")
-        ),
-        (80, 7),
-        "{sums:#?}"
+        find(&found, cache_read, &[chat, unknown]).len(),
+        1,
+        "{found:#?}"
+    );
+    assert!(
+        find(
+            &found,
+            reasoning,
+            &[("gen_ai.operation.name", "invoke_agent")]
+        )
+        .is_empty(),
+        "{found:#?}"
+    );
+
+    // The input and output counters are unchanged: the cache and reasoning
+    // tokens are not added to them, and invoke_agent does not repeat them.
+    let input = "gen_ai.client.inference.usage.input_tokens";
+    let output = "gen_ai.client.inference.usage.output_tokens";
+    assert_eq!(total(input, &[chat, unknown]), 80, "{found:#?}");
+    assert_eq!(total(output, &[chat, unknown]), 7, "{found:#?}");
+
+    // The retired metric is gone.
+    assert!(
+        !found.iter().any(|p| p.name.starts_with("rig.token.")),
+        "{found:#?}"
     );
 }
 
@@ -741,30 +729,48 @@ async fn cache_and_reasoning_tokens_become_rig_token_usage() {
 async fn a_span_without_cache_or_reasoning_tokens_records_none() {
     // `run_agent` reports input and output tokens only.
     let captured = capture(run_agent).await;
-    let sums = histogram_sums(&captured);
+    let found = points(&captured);
 
     assert!(
-        !sums
-            .iter()
-            .any(|(metric, _, _)| metric == "rig.token.usage"),
-        "{sums:#?}"
+        find(
+            &found,
+            "gen_ai.client.inference.usage.cache_read.input_tokens",
+            &[]
+        )
+        .is_empty(),
+        "{found:#?}"
+    );
+    assert!(
+        find(
+            &found,
+            "gen_ai.client.inference.usage.reasoning.output_tokens",
+            &[]
+        )
+        .is_empty(),
+        "{found:#?}"
     );
     // Input and output, one point each for the chat spans.
-    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
-    let token_points: Vec<_> = sums
-        .iter()
-        .filter(|(metric, attrs, _)| {
-            metric == "gen_ai.client.inference.operation.input_tokens" && attrs.contains(&chat)
-        })
-        .collect();
-    assert_eq!(token_points.len(), 1, "{sums:#?}");
-    let output_points = sums
-        .iter()
-        .filter(|(metric, attrs, _)| {
-            metric == "gen_ai.client.inference.operation.output_tokens" && attrs.contains(&chat)
-        })
-        .count();
-    assert_eq!(output_points, 1, "{sums:#?}");
+    let chat = ("gen_ai.operation.name", "chat");
+    assert_eq!(
+        find(
+            &found,
+            "gen_ai.client.inference.operation.input_tokens",
+            &[chat]
+        )
+        .len(),
+        1,
+        "{found:#?}"
+    );
+    assert_eq!(
+        find(
+            &found,
+            "gen_ai.client.inference.operation.output_tokens",
+            &[chat]
+        )
+        .len(),
+        1,
+        "{found:#?}"
+    );
 }
 
 /// Token usage is counted once per model call: the token histograms are
