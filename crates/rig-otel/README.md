@@ -13,6 +13,16 @@ what a backend needs beyond the spans:
 | **Sessions** | `set_session` gives a span and everything under it a `session.id`, which travels as W3C baggage to the services it calls. |
 | **Across processes** | `inject` and `extract` carry `traceparent` and `baggage` in HTTP headers, so an agent calling another (A2A, MCP) makes one trace. |
 
+Dependencies for the first example:
+
+```toml
+[dependencies]
+rig-otel = "0.47"
+tracing = "0.1"
+tracing-opentelemetry = "0.33"
+http = "1"
+```
+
 ```rust
 use rig_agent::Agent;
 use tracing::Instrument;
