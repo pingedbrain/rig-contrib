@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 
+## 0.47.7 (2026-11-29)
+
+- No changes; released with the other crates.
+
 ## 0.47.6 (2026-11-28)
 
 - `McpServer::resource_template(uri_template, name, description, mime_type, read)` and `resource_template_presented`, opt-in: RFC 6570 `{name}` templates, listed by `resources/templates/list` and read for matching URIs with percent-decoded variables. Malformed or repeated templates are refused at build; completion takes a template's text as the target.

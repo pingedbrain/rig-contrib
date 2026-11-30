@@ -261,16 +261,23 @@ impl<S: TaskStore> A2aServer<S> {
     /// SDK refuses a request that does not activate an extension the card
     /// marks `required`, with `ExtensionSupportRequiredError`. The server
     /// echoes the activated extensions it declares in the response's
-    /// `A2A-Extensions` header. The agent run does not see the activation.
+    /// `A2A-Extensions` header. A tool or hook in the agent run reads the
+    /// activated URIs with [`activated_extensions`](crate::activated_extensions).
     ///
-    /// Call it once per extension. Unset, the card omits `extensions`.
+    /// Adding a URI that is already declared is ignored. The first declaration
+    /// is kept, and the card keeps the order of the first declarations.
+    ///
+    /// Unset, the card omits `extensions`.
     #[must_use]
     pub fn extension(mut self, extension: AgentExtension) -> Self {
-        self.card
+        let declared = self
+            .card
             .capabilities
             .extensions
-            .get_or_insert_with(Vec::new)
-            .push(extension);
+            .get_or_insert_with(Vec::new);
+        if !declared.iter().any(|known| known.uri == extension.uri) {
+            declared.push(extension);
+        }
         self
     }
 
@@ -422,10 +429,19 @@ impl<S: TaskStore> A2aServer<S> {
         // The handler and the push wrapper read one task store: the wrapper
         // needs it to tell live tasks from purged ones.
         let tasks: Arc<dyn TaskStore> = Arc::new(self.store);
-        let mut handler =
-            DefaultRequestHandler::new(self.executor, SharedTasks(Arc::clone(&tasks)))
-                .with_capabilities(card.capabilities.clone())
-                .with_default_input_modes(card.default_input_modes.clone());
+        let declared: Arc<[String]> = card
+            .capabilities
+            .extensions
+            .iter()
+            .flatten()
+            .map(|extension| extension.uri.clone())
+            .collect();
+        let mut handler = DefaultRequestHandler::new(
+            self.executor.declaring(Arc::clone(&declared)),
+            SharedTasks(Arc::clone(&tasks)),
+        )
+        .with_capabilities(card.capabilities.clone())
+        .with_default_input_modes(card.default_input_modes.clone());
         if let Some(extended) = extended {
             handler = handler.with_extended_agent_card(extended);
         }
@@ -435,13 +451,6 @@ impl<S: TaskStore> A2aServer<S> {
                 self.push.sender(),
             );
         }
-        let declared: Arc<[String]> = card
-            .capabilities
-            .extensions
-            .iter()
-            .flatten()
-            .map(|extension| extension.uri.clone())
-            .collect();
         let handler = Arc::new(handler);
         let v03_card = v03::card(
             &card,

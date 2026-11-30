@@ -104,7 +104,9 @@ pub use client::{
     ReplyEvent,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use executor::{A2aExecutor, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MAX_RUN_DURATION};
+pub use executor::{
+    A2aExecutor, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MAX_RUN_DURATION, activated_extensions,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use history::{DEFAULT_HISTORY_TOKENS, DEFAULT_MAX_CONTEXTS};
 #[cfg(not(target_family = "wasm"))]
