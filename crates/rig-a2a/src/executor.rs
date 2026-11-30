@@ -72,18 +72,15 @@ pub fn activated_extensions() -> Vec<String> {
 /// The declared extensions a request activated, from its service params (the
 /// headers the SDK passes on, keyed in lowercase).
 fn activated_from(params: &ServiceParams, declared: &[String]) -> Arc<[String]> {
-    let mut activated: Vec<String> = params
-        .get(crate::server::EXTENSIONS_HEADER.as_str())
-        .into_iter()
-        .flatten()
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|uri| declared.iter().any(|declared| declared == uri))
-        .map(str::to_owned)
-        .collect();
-    activated.sort_unstable();
-    activated.dedup();
-    activated.into()
+    crate::server::activated_in(
+        params
+            .get(crate::server::EXTENSIONS_HEADER.as_str())
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+        declared,
+    )
+    .into()
 }
 
 /// A typed run, erased: the agent, the prompt and the history in; the answer
