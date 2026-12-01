@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.11 (2026-12-01)
 
 - Add `Browser` and five browser tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_back`) over AgentCore's cloud browser and Chrome DevTools Protocol, with a URL policy and accessibility snapshots with refs. A stop that AWS reports as already terminated now counts as stopped for Code Interpreter too.
 

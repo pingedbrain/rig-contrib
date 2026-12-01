@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.11 (2026-12-01)
 
 - `A2aServer::allow_any_host()` makes the current behaviour explicit (every `Host` is answered, no warning) and keeps working after 0.48. A server with neither `allowed_hosts` nor `allow_any_host` logs one warning, the first time it gets a request for a non-loopback host, ahead of the 0.48 default that refuses other hosts. The docs of `RemoteError`, `FileContent` and `ReplyEvent` say they become `#[non_exhaustive]` in 0.48.
 
