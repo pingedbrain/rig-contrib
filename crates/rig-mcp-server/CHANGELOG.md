@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Caching hints for MCP 2026-07-28 (SEP-2549): `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list` and static `resources/read` results now set `ttlMs` and `cacheScope`, which that version requires. Catalog results are `public` with a one-minute TTL, which `McpServer::list_ttl(Duration)` changes; they are `private` when a bearer token guards the endpoint, since a shared cache could then serve them to callers without the token. Template reads are `ttlMs: 0` and `private`, because a callback produces their text. Clients on 2025-11-25 get the same results without the fields.
+
 ## 0.47.8 (2026-11-30)
 
 - Docs: the first example lists its dependencies (`rig-mcp-server`, `schemars`, `serde` with `derive`, `serde_json`).
