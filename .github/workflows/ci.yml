@@ -63,8 +63,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Compares every workspace crate with its latest version on crates.io.
-      # rig-agentcore-tools has no release yet, so there is no baseline; drop this
-      # line after its first publish.
       - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
         # rig-web and rig-agentcore-tools are not on crates.io yet; remove them from this list after their first release.
         with:

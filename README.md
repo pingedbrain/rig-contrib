@@ -24,15 +24,12 @@ works with Rig 0.47.
   [crates.io](https://crates.io/crates/rig-otel) · [docs](https://docs.rs/rig-otel)
 - **[`rig-evals`](crates/rig-evals)**: Evaluate Rig agents: datasets, built-in and LLM-judge evaluators, AWS AgentCore Evaluations, pass-rate thresholds for CI, JUnit/JSON/Markdown reports.  
   [crates.io](https://crates.io/crates/rig-evals) · [docs](https://docs.rs/rig-evals)
-<<<<<<< HEAD
-- **[`rig-agentcore-tools`](crates/rig-agentcore-tools)**: Rig tools that run Python, JavaScript and TypeScript in AWS Bedrock AgentCore Code Interpreter, not on the host.  
-  [crates.io](https://crates.io/crates/rig-agentcore-tools) · [docs](https://docs.rs/rig-agentcore-tools)
-=======
 - **[`rig-web`](crates/rig-web)**: Web fetch and search tools for Rig agents, with an SSRF guard that blocks private and metadata addresses, pins connections to vetted IPs and caps response size. Tavily, Brave and SearXNG.  
   [crates.io](https://crates.io/crates/rig-web) · [docs](https://docs.rs/rig-web)
->>>>>>> origin/main
 - **[`rig-agentcore`](crates/rig-agentcore)**: Run a Rig agent on AWS Bedrock AgentCore Runtime: its HTTP contract, sessions, streaming and the traces AgentCore reads.  
   [crates.io](https://crates.io/crates/rig-agentcore) · [docs](https://docs.rs/rig-agentcore)
+- **[`rig-agentcore-tools`](crates/rig-agentcore-tools)**: Rig tools that run Python, JavaScript and TypeScript in AWS Bedrock AgentCore Code Interpreter, not on the host.  
+  [crates.io](https://crates.io/crates/rig-agentcore-tools) · [docs](https://docs.rs/rig-agentcore-tools)
 
 Each crate stands on its own; add only the ones you need:
 
