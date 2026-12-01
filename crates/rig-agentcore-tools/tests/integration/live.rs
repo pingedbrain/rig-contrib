@@ -4,8 +4,10 @@
 use std::time::Duration;
 
 use aws_config::BehaviorVersion;
-use aws_sdk_bedrockagentcore::types::CodeInterpreterSessionStatus;
-use rig_agentcore_tools::{CodeInterpreter, DEFAULT_IDENTIFIER, Error, Language};
+use aws_sdk_bedrockagentcore::types::{BrowserSessionStatus, CodeInterpreterSessionStatus};
+use rig_agentcore_tools::{
+    Browser, BrowserError, CodeInterpreter, DEFAULT_BROWSER, DEFAULT_IDENTIFIER, Error, Language,
+};
 
 fn enabled() -> bool {
     std::env::var("RIG_AGENTCORE_LIVE").is_ok_and(|value| value == "1")
@@ -166,6 +168,109 @@ except Exception as error:
     assert_ne!(status, Some(CodeInterpreterSessionStatus::Ready));
     assert!(
         matches!(expired, Err(Error::SessionEnded)),
+        "expected SessionEnded after the timeout, got {expired:?}"
+    );
+}
+
+/// The ref of the first snapshot line that contains `text`, such as `e18`.
+fn ref_of(snapshot: &str, text: &str) -> Option<String> {
+    snapshot
+        .lines()
+        .find(|line| line.contains(text))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .map(str::to_owned)
+}
+
+/// Navigate, snapshot, click a ref, go back, and stop. Then AWS must not report READY.
+#[tokio::test]
+#[ignore = "live AWS: set RIG_AGENTCORE_LIVE=1 and AWS credentials"]
+async fn browser_navigates_clicks_goes_back_and_stops() {
+    if !should_run() {
+        return;
+    }
+    let browser = Browser::from_env()
+        .await
+        .session_timeout(Duration::from_secs(300));
+
+    let page = browser
+        .navigate("https://example.com")
+        .await
+        .expect("navigate");
+    assert_eq!(page.title, "Example Domain");
+    let Some(link) = ref_of(&page.snapshot, "Learn more") else {
+        let _ = browser.close().await;
+        panic!("no ref for the link; snapshot was:\n{}", page.snapshot);
+    };
+    let session = browser.session_id().await.expect("a session is running");
+
+    let clicked = browser.click(&link).await.expect("click the link");
+    assert_ne!(
+        clicked.url, "https://example.com/",
+        "the click did not navigate"
+    );
+    println!("after click: {} | {}", clicked.url, clicked.title);
+
+    let back = browser.back().await.expect("back");
+    assert_eq!(back.url, "https://example.com/");
+
+    // A stale ref from before the navigation must be refused by the browser tools, not sent.
+    assert!(matches!(
+        browser.click("e99999").await,
+        Err(BrowserError::UnknownRef(_))
+    ));
+
+    browser.close().await.expect("close");
+    assert!(browser.session_id().await.is_none());
+
+    let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+    let client = aws_sdk_bedrockagentcore::Client::new(&config);
+    let status = client
+        .get_browser_session()
+        .browser_identifier(DEFAULT_BROWSER)
+        .session_id(&session)
+        .send()
+        .await
+        .ok()
+        .and_then(|out| out.status().cloned());
+    println!("final status: {status:?}");
+    assert_ne!(status, Some(BrowserSessionStatus::Ready));
+}
+
+/// A 60-second session: a call after its timeout must say the session ended.
+#[tokio::test]
+#[ignore = "live AWS: set RIG_AGENTCORE_LIVE=1 and AWS credentials"]
+async fn browser_session_expiry_is_reported() {
+    if !should_run() {
+        return;
+    }
+    let browser = Browser::from_env()
+        .await
+        .session_timeout(Duration::from_secs(60));
+    browser
+        .navigate("https://example.com")
+        .await
+        .expect("navigate");
+    let session = browser.session_id().await.expect("a session is running");
+    tokio::time::sleep(Duration::from_secs(75)).await;
+    let expired = browser.snapshot().await;
+    println!("after expiry: {expired:?}");
+    let _ = browser.close().await;
+
+    let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+    let client = aws_sdk_bedrockagentcore::Client::new(&config);
+    let status = client
+        .get_browser_session()
+        .browser_identifier(DEFAULT_BROWSER)
+        .session_id(&session)
+        .send()
+        .await
+        .ok()
+        .and_then(|out| out.status().cloned());
+    println!("final status: {status:?}");
+    assert_ne!(status, Some(BrowserSessionStatus::Ready));
+    assert!(
+        matches!(expired, Err(BrowserError::SessionEnded)),
         "expected SessionEnded after the timeout, got {expired:?}"
     );
 }

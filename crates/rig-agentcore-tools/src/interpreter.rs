@@ -379,10 +379,12 @@ fn session_seconds(timeout: Duration) -> Result<i32, Error> {
     i32::try_from(seconds).map_err(|_| Error::Timeout(seconds))
 }
 
-/// Whether AWS says the session is gone. Two answers mean that: a missing
-/// resource, and a validation error saying the session "is not active", which
-/// is what AWS returns for a session that timed out (seen on 2026-12-01 in us-east-1).
-fn is_session_gone<E, R>(error: &SdkError<E, R>) -> bool
+/// Whether AWS says the session is gone. Three answers mean that: a missing
+/// resource; a validation error saying the session "is not active", which is
+/// what AWS returns for a session that timed out (seen on 2026-12-01 in
+/// us-east-1); and a conflict saying the session is "already terminated", which
+/// AWS returns when a stop arrives after the session ended (seen on 2026-12-01).
+pub(crate) fn is_session_gone<E, R>(error: &SdkError<E, R>) -> bool
 where
     E: ProvideErrorMetadata,
 {
@@ -394,6 +396,9 @@ where
         Some("ValidationException") => service
             .message()
             .is_some_and(|message| message.contains("is not active")),
+        Some("ConflictException") => service
+            .message()
+            .is_some_and(|message| message.contains("already terminated")),
         _ => false,
     }
 }
@@ -500,6 +505,21 @@ mod tests {
         )]);
         set_session(&interpreter, "sess-2").await;
         interpreter.close().await.expect("not found is stopped");
+        assert!(interpreter.session_id().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_an_already_terminated_session_counts_as_stopped() {
+        let interpreter = replaying(vec![(
+            409,
+            Some("ConflictException"),
+            r#"{"message":"Session already terminated"}"#,
+        )]);
+        set_session(&interpreter, "sess-5").await;
+        interpreter
+            .close()
+            .await
+            .expect("already terminated is stopped");
         assert!(interpreter.session_id().await.is_none());
     }
 

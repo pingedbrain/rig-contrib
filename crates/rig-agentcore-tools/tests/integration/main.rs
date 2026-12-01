@@ -7,8 +7,10 @@
     clippy::expect_used,
     clippy::panic,
     clippy::unwrap_used,
-    clippy::unreachable
+    clippy::unreachable,
+    clippy::indexing_slicing
 )]
 
+mod browser;
 mod live;
 mod offline;
