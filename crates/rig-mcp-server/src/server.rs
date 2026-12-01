@@ -361,7 +361,8 @@ impl McpServer {
     /// `resources/templates/list` results, and reads of static resources.
     /// Defaults to one minute, so a restarted server is picked up soon.
     /// Only sent to clients on protocol 2026-07-28 or later. Template reads
-    /// are never cached: their text comes from a callback.
+    /// are never cached: their text comes from a callback. A TTL beyond
+    /// `u64::MAX` milliseconds is sent as `u64::MAX`.
     #[must_use]
     pub fn list_ttl(mut self, ttl: Duration) -> Self {
         self.list_ttl = ttl;
