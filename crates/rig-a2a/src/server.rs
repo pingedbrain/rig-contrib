@@ -1,6 +1,7 @@
 //! The agent card and the Axum router that serve an agent over A2A.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use a2a::{
     AgentCapabilities, AgentCard, AgentExtension, AgentInterface, AgentSkill,
@@ -49,13 +50,37 @@ pub struct A2aServer<S = InMemoryTaskStore> {
     url: String,
     bearer: Option<String>,
     extended_card: Option<AgentCard>,
-    allowed_hosts: Option<Vec<String>>,
+    host_policy: HostPolicy,
     max_request_bytes: usize,
     push: PushSettings,
 }
 
+/// How the `Host` header is checked. The last of
+/// [`allowed_hosts`](A2aServer::allowed_hosts) and
+/// [`allow_any_host`](A2aServer::allow_any_host) called sets this.
+#[derive(Debug, Clone, Default)]
+enum HostPolicy {
+    /// Neither method was called: every host is answered, and the first
+    /// non-loopback host logs a one-time warning.
+    #[default]
+    Unset,
+    /// Only these hosts are answered.
+    Allowed(Vec<String>),
+    /// Every host is answered, as an explicit choice.
+    Any,
+}
+
+/// The `Host` check, with the once-per-server warning flag.
+struct HostCheck {
+    policy: HostPolicy,
+    warned: AtomicBool,
+}
+
 /// The largest request body a server reads by default: 2 MiB.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// How much of a non-loopback `Host` value the warning logs.
+const WARNED_HOST_CHARS: usize = 64;
 
 impl A2aServer {
     /// Serve `agent` at `url`, the base URL clients reach this server at.
@@ -74,7 +99,7 @@ impl A2aServer {
             url,
             bearer: None,
             extended_card: None,
-            allowed_hosts: None,
+            host_policy: HostPolicy::Unset,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             push: PushSettings::new(),
         }
@@ -194,14 +219,30 @@ impl<S: TaskStore> A2aServer<S> {
     /// any port, or `host:port`, which matches only that port. Host names
     /// compare without case. An empty list refuses every request.
     ///
-    /// Off by default: without this call the `Host` header is not checked.
+    /// Off by default: without this call or [`allow_any_host`](Self::allow_any_host),
+    /// the `Host` header is not refused, and the first request for a
+    /// non-loopback host logs a warning once. The last of the two calls wins.
     #[must_use]
     pub fn allowed_hosts<I, H>(mut self, hosts: I) -> Self
     where
         I: IntoIterator<Item = H>,
         H: Into<String>,
     {
-        self.allowed_hosts = Some(hosts.into_iter().map(Into::into).collect());
+        self.host_policy = HostPolicy::Allowed(hosts.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Answer every `Host` header, as the server does by default. This makes
+    /// that choice explicit: no warning is logged for a non-loopback host.
+    /// Call it when a server is meant to be reached under any name.
+    ///
+    /// Rig 0.48 changes the default to answer only `localhost`, `127.0.0.1`
+    /// and `[::1]`. This method keeps accepting any host after 0.48. The last
+    /// of this and [`allowed_hosts`](Self::allowed_hosts) called sets the
+    /// policy, so calling `allowed_hosts` after it restores the allowlist.
+    #[must_use]
+    pub fn allow_any_host(mut self) -> Self {
+        self.host_policy = HostPolicy::Any;
         self
     }
 
@@ -395,7 +436,7 @@ impl<S: TaskStore> A2aServer<S> {
             url: self.url,
             bearer: self.bearer,
             extended_card: self.extended_card,
-            allowed_hosts: self.allowed_hosts,
+            host_policy: self.host_policy,
             max_request_bytes: self.max_request_bytes,
             push: self.push,
         }
@@ -484,10 +525,13 @@ impl<S: TaskStore> A2aServer<S> {
                 echo_extensions,
             ));
         // Outermost, so a refused request never reaches an agent or a card.
-        let host_guard = self.allowed_hosts.map(Arc::new);
+        let host_check = Arc::new(HostCheck {
+            policy: self.host_policy,
+            warned: AtomicBool::new(false),
+        });
         calls
             .merge(cards)
-            .layer(axum::middleware::from_fn_with_state(host_guard, check_host))
+            .layer(axum::middleware::from_fn_with_state(host_check, check_host))
     }
 }
 
@@ -554,30 +598,53 @@ async fn echo_extensions(
     response
 }
 
-/// Answers 403 when `Host` is not one of the allowed hosts, or passes every
-/// request when no list is set.
-async fn check_host(
-    State(allowed): State<Option<Arc<Vec<String>>>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(allowed) = allowed else {
-        return next.run(request).await;
-    };
+/// Answers 403 when `Host` is not one of the allowed hosts. Passes every
+/// request when the policy is `Any` or `Unset`; `Unset` logs a warning once
+/// per server, on the first request for a non-loopback host.
+async fn check_host(State(check): State<Arc<HostCheck>>, request: Request, next: Next) -> Response {
     let given = request
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    if host_allowed(&allowed, given) {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Host not allowed"}}"#,
-        )
-            .into_response()
+    match &check.policy {
+        HostPolicy::Any => next.run(request).await,
+        HostPolicy::Unset => {
+            if let Some(given) = given
+                && !is_loopback(given)
+                && !check.warned.swap(true, Ordering::Relaxed)
+            {
+                let shown: String = given.chars().take(WARNED_HOST_CHARS).collect();
+                tracing::warn!(
+                    host = ?shown,
+                    "rig-a2a 0.48 will refuse requests for this host by default; call A2aServer::allowed_hosts(...) or allow_any_host(). See https://github.com/pingedbrain/rig-contrib/issues/98"
+                );
+            }
+            next.run(request).await
+        }
+        HostPolicy::Allowed(allowed) => {
+            if host_allowed(allowed, given) {
+                next.run(request).await
+            } else {
+                (
+                    StatusCode::FORBIDDEN,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Host not allowed"}}"#,
+                )
+                    .into_response()
+            }
+        }
     }
+}
+
+/// Whether a `Host` value names `localhost`, `127.0.0.1` or `[::1]`, with
+/// or without a port.
+fn is_loopback(given: &str) -> bool {
+    Authority::try_from(given.trim()).is_ok_and(|authority| {
+        matches!(
+            normalize_host(authority.host()).as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        )
+    })
 }
 
 /// Matches a `Host` value against the list the way rmcp does for MCP: the
