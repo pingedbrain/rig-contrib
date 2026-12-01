@@ -72,12 +72,18 @@ pub enum GenAiSemconv {
     /// `gen_ai.client.token.usage`, as Rig has always emitted them. The default.
     #[default]
     Legacy,
-    /// The current semantic conventions' names only, for example
-    /// `gen_ai.client.inference.duration` and the
-    /// `gen_ai.client.inference.usage.*` counters.
+    /// The current semantic conventions' names, with the current duration
+    /// buckets: for example `gen_ai.client.inference.duration` and the
+    /// `gen_ai.client.inference.usage.*` counters. The generic
+    /// `gen_ai.client.operation.duration` stays for operations with no
+    /// dedicated name (`rerank`, `transcription`, `image_generation`,
+    /// `audio_generation`), as the semantic conventions keep it for those, and
+    /// records them with the current buckets. No legacy token histogram is
+    /// recorded.
     Latest,
     /// Both the legacy and the current names, so dashboards can move without a
-    /// gap. Costs roughly twice the GenAI metric series.
+    /// gap. Costs roughly twice the GenAI metric series. Given together with
+    /// `gen_ai_latest_experimental` in the variable, this mode wins.
     Duplicate,
 }
 
@@ -247,8 +253,8 @@ impl LatestMetrics {
 
     /// The duration histogram for an operation, or none. `invoke_agent` and
     /// `execute_tool` have dedicated metrics, recorded in `on_close`.
-    /// `retrieval` has none: the semconv says not to report the generic metric
-    /// for it.
+    /// `retrieval` has none here: the semantic conventions give it its own
+    /// metric, `gen_ai.retrieval.duration`, which Rig does not emit yet.
     fn duration_for(&self, operation: &str) -> Option<&Histogram<f64>> {
         match operation {
             "invoke_agent" | "execute_tool" | "retrieval" => None,
