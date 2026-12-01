@@ -32,6 +32,7 @@ mod browser_tool;
 mod cdp;
 mod error;
 mod interpreter;
+mod json;
 mod output;
 mod snapshot;
 mod tool;

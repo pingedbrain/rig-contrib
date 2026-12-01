@@ -3,13 +3,13 @@
 //! A ref is `e<backendDOMNodeId>`. The id is stable for the life of the
 //! document and needs no script in the page, so a ref maps straight back to
 //! its node through CDP.
-#![allow(clippy::indexing_slicing)] // serde_json's Value index never panics: a missing key is null.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::error::BrowserError;
+use crate::json::field;
 
 /// Roles a model can act on. Other focusable nodes also get a ref.
 const INTERACTIVE: &[&str] = &[
@@ -52,10 +52,13 @@ struct Line {
 
 /// Renders the result of `Accessibility.getFullAXTree`, cut to `max_chars`.
 pub(crate) fn render(ax: &Value, max_chars: usize) -> Rendered {
-    let nodes = ax["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let nodes = field(ax, "nodes")
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let by_id: HashMap<&str, &Value> = nodes
         .iter()
-        .filter_map(|node| node["nodeId"].as_str().map(|id| (id, node)))
+        .filter_map(|node| field(node, "nodeId").as_str().map(|id| (id, node)))
         .collect();
     let mut lines = Vec::new();
     if let Some(root) = nodes.first() {
@@ -110,10 +113,10 @@ fn walk<'a>(
     if guard > MAX_DEPTH {
         return;
     }
-    let role = node["role"]["value"].as_str().unwrap_or("");
-    let name = clean(node["name"]["value"].as_str().unwrap_or(""));
+    let role = field(field(node, "role"), "value").as_str().unwrap_or("");
+    let name = clean(field(field(node, "name"), "value").as_str().unwrap_or(""));
     let children = || {
-        node["childIds"]
+        field(node, "childIds")
             .as_array()
             .into_iter()
             .flatten()
@@ -121,7 +124,7 @@ fn walk<'a>(
     };
 
     // Ignored nodes and the folded containers keep their children at the same depth.
-    if node["ignored"].as_bool().unwrap_or(false) || role == "InlineTextBox" {
+    if field(node, "ignored").as_bool().unwrap_or(false) || role == "InlineTextBox" {
         if role != "InlineTextBox" {
             for child in children() {
                 walk(child, depth, parent_name, by_id, lines, guard + 1);
@@ -182,7 +185,7 @@ fn walk<'a>(
     }
 
     let focusable = properties.get("focusable").map(String::as_str) == Some("true");
-    let backend = node["backendDOMNodeId"].as_i64();
+    let backend = field(node, "backendDOMNodeId").as_i64();
     let reference = match backend {
         Some(id) if INTERACTIVE.contains(&role) || focusable => {
             text.push_str(&format!(" [ref=e{id}]"));
@@ -199,13 +202,13 @@ fn walk<'a>(
 
 /// The node's properties as name to text. Booleans and numbers become text too.
 fn properties(node: &Value) -> HashMap<&str, String> {
-    node["properties"]
+    field(node, "properties")
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|property| {
-            let name = property["name"].as_str()?;
-            let value = match &property["value"]["value"] {
+            let name = field(property, "name").as_str()?;
+            let value = match &field(field(property, "value"), "value") {
                 Value::String(text) => text.clone(),
                 Value::Bool(flag) => flag.to_string(),
                 Value::Number(number) => number.to_string(),
@@ -296,7 +299,7 @@ mod tests {
     #[test]
     fn checked_state_and_a_plain_checkbox_render() {
         let mut ax = page();
-        ax["nodes"][0]["childIds"] = json!(["11"]);
+        *ax.pointer_mut("/nodes/0/childIds").unwrap() = json!(["11"]);
         let rendered = render(&ax, 10_000);
         assert_eq!(rendered.text, "- checkbox \"Agree\" [checked] [ref=e40]");
     }
@@ -334,8 +337,12 @@ mod tests {
     #[test]
     fn names_are_quoted_and_capped() {
         let mut ax = page();
-        ax["nodes"][0]["childIds"] = json!(["12"]);
-        ax["nodes"].as_array_mut().unwrap().push(json!({
+        *ax.pointer_mut("/nodes/0/childIds").unwrap() = json!(["12"]);
+        ax.pointer_mut("/nodes")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
             "nodeId": "12", "role": {"value": "button"},
             "name": {"value": format!("say \"hi\"\n{}", "x".repeat(300))},
             "backendDOMNodeId": 5, "childIds": []}));

@@ -3,7 +3,6 @@
 //! Calls are sent one at a time. While a call waits for its reply, events are
 //! read and kept: page loads, JavaScript dialogs (dismissed at once) and new
 //! tabs opened by the page.
-#![allow(clippy::indexing_slicing)] // serde_json's Value index never panics: a missing key is null.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -14,16 +13,23 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::http::Request;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
 
 use crate::error::{BoxError, BrowserError};
+use crate::json::field;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// The longest wait for one reply from the browser.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest message and frame the browser may send, in bytes. A snapshot
+/// or a screenshot fits well inside them.
+const MAX_MESSAGE_BYTES: usize = 16 << 20;
+const MAX_FRAME_BYTES: usize = 4 << 20;
 
 /// Longest text of a dialog kept for the model, in characters.
 const DIALOG_CHARS: usize = 1_000;
@@ -45,7 +51,10 @@ impl Cdp {
         request: Request<()>,
         connector: Option<Connector>,
     ) -> Result<Self, BrowserError> {
-        let (socket, _) = connect_async_tls_with_config(request, None, false, connector)
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_FRAME_BYTES));
+        let (socket, _) = connect_async_tls_with_config(request, Some(config), false, connector)
             .await
             .map_err(|error| BrowserError::Connect(boxed(error)))?;
         Ok(Self {
@@ -71,12 +80,12 @@ impl Cdp {
         )
         .await?;
         let targets = self.send("Target.getTargets", json!({}), None).await?;
-        let page = targets["targetInfos"]
+        let page = field(&targets, "targetInfos")
             .as_array()
             .into_iter()
             .flatten()
-            .find(|info| info["type"] == "page")
-            .and_then(|info| info["targetId"].as_str())
+            .find(|info| *field(info, "type") == "page")
+            .and_then(|info| field(info, "targetId").as_str())
             .map(str::to_owned);
         let target = match page {
             Some(target) => target,
@@ -140,7 +149,7 @@ impl Cdp {
         if self.seen.contains(&key) {
             return Ok(true);
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         loop {
             let Some(frame) = self.next_frame(deadline).await? else {
                 return Ok(false);
@@ -175,23 +184,23 @@ impl Cdp {
         let id = self.next_id;
         self.next_id += 1;
         let mut message = json!({"id": id, "method": method, "params": params});
-        if let Some(session) = session {
-            message["sessionId"] = Value::String(session);
+        if let (Some(session), Some(map)) = (session, message.as_object_mut()) {
+            map.insert("sessionId".into(), Value::String(session));
         }
         self.socket
             .send(Message::Text(message.to_string().into()))
             .await
             .map_err(|error| BrowserError::Connect(boxed(error)))?;
-        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let deadline = deadline_after(REPLY_TIMEOUT);
         loop {
             let Some(frame) = self.next_frame(deadline).await? else {
                 return Err(BrowserError::Protocol(format!(
                     "{method} did not answer in time"
                 )));
             };
-            if frame["id"].as_u64() == Some(id) {
+            if field(&frame, "id").as_u64() == Some(id) {
                 if let Some(error) = frame.get("error") {
-                    let text = error["message"].as_str().unwrap_or("unknown error");
+                    let text = field(error, "message").as_str().unwrap_or("unknown error");
                     return Err(BrowserError::Protocol(format!("{method}: {text}")));
                 }
                 return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
@@ -225,22 +234,24 @@ impl Cdp {
 
     /// Records an event, and handles the ones that need a reply.
     async fn note(&mut self, frame: &Value) -> Result<(), BrowserError> {
-        let Some(method) = frame["method"].as_str() else {
+        let Some(method) = field(frame, "method").as_str() else {
             return Ok(());
         };
-        let session = frame["sessionId"].as_str().unwrap_or("").to_owned();
+        let session = field(frame, "sessionId").as_str().unwrap_or("").to_owned();
         match method {
             "Target.targetCreated" => {
-                let info = &frame["params"]["targetInfo"];
-                if info["type"] == "page"
-                    && info["openerId"].as_str() == Some(self.target.as_str())
-                    && let Some(id) = info["targetId"].as_str()
+                let info = &field(field(frame, "params"), "targetInfo");
+                if *field(info, "type") == "page"
+                    && field(info, "openerId").as_str() == Some(self.target.as_str())
+                    && let Some(id) = field(info, "targetId").as_str()
                 {
                     self.new_targets.push(id.to_owned());
                 }
             }
             "Page.javascriptDialogOpening" if session == self.session => {
-                let message = frame["params"]["message"].as_str().unwrap_or("");
+                let message = field(field(frame, "params"), "message")
+                    .as_str()
+                    .unwrap_or("");
                 self.dialog = Some(message.chars().take(DIALOG_CHARS).collect());
                 // Dismiss it now, or the page stays blocked. The reply is not awaited.
                 let id = self.next_id;
@@ -263,6 +274,14 @@ impl Cdp {
         }
         Ok(())
     }
+}
+
+/// The instant `timeout` from now. A timeout too long for the clock is clamped
+/// to a day, rather than panicking on the addition.
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400))
 }
 
 fn string_field(value: &Value, field: &str) -> Result<String, BrowserError> {

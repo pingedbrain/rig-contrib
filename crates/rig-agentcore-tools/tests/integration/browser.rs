@@ -117,6 +117,8 @@ struct State {
     log: Vec<Seen>,
     authorization: Vec<String>,
     close_on_next_snapshot: bool,
+    /// Drops new WebSocket connections before the handshake, as if the browser refused them.
+    refuse_connections: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -378,6 +380,14 @@ async fn fake_browser(start_url: &str) -> (u16, Shared) {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
+            let refuse = shared
+                .lock()
+                .map(|state| state.refuse_connections)
+                .unwrap_or(false);
+            if refuse {
+                drop(stream);
+                continue;
+            }
             let auth = shared.clone();
             let accepted =
                 accept_hdr_async(stream, move |request: &Request, response: Response| {
@@ -541,6 +551,10 @@ async fn navigate_snapshot_click_back_and_close_round_trip() {
         .expect("navigate");
     assert_eq!(first.url, "https://example.com/");
     assert_eq!(first.title, "Example Domain");
+    assert!(
+        !format!("{first:?}").contains("Example Domain"),
+        "page content leaked into Debug"
+    );
     assert!(
         first
             .snapshot
@@ -736,16 +750,94 @@ async fn a_refused_stop_keeps_the_session_and_an_already_terminated_one_counts_a
 }
 
 #[tokio::test]
-async fn a_session_aws_reports_terminated_ends_and_the_next_action_says_so() {
+async fn a_terminated_session_clears_the_slot_and_the_next_action_starts_a_new_one() {
     let (port, state) = fake_browser("https://example.com/").await;
     state.lock().expect("state").close_on_next_snapshot = true;
     let browser = browser(vec![
         start_reply(port, "sess-16"),
         status_reply("TERMINATED"),
+        start_reply(port, "sess-16b"),
+        stop_reply(),
     ]);
-    browser.snapshot().await.expect_err("the socket closed");
-    // The socket is closed and AWS says TERMINATED: the session is over.
+    let ended = browser.snapshot().await.expect_err("the socket closed");
+    assert!(matches!(ended, BrowserError::SessionEnded), "{ended:?}");
     assert!(browser.session_id().await.is_none());
+
+    // The next action starts a new session and gets an answer from it.
+    let next = browser.snapshot().await.expect("a new session answers");
+    assert_eq!(next.url, "https://example.com/");
+    assert_eq!(browser.session_id().await.as_deref(), Some("sess-16b"));
+    browser.close().await.expect("close the new session");
+}
+
+/// A socket that drops, where the reconnect is refused and AWS then says TERMINATED:
+/// the slot is cleared, not left with a dead connection.
+#[tokio::test]
+async fn a_refused_reconnect_on_a_terminated_session_clears_the_slot() {
+    let (port, state) = fake_browser("https://example.com/").await;
+    let browser = browser(vec![
+        start_reply(port, "sess-18"),
+        status_reply("READY"),
+        status_reply("TERMINATED"),
+        start_reply(port, "sess-18b"),
+        stop_reply(),
+    ]);
+    // The session connects normally; then the socket drops and the reconnect is refused.
+    browser.snapshot().await.expect("the session starts");
+    {
+        let mut state = state.lock().expect("state");
+        state.close_on_next_snapshot = true;
+        state.refuse_connections = true;
+    }
+    let first = browser.snapshot().await.expect_err("the socket closed");
+    assert!(matches!(first, BrowserError::SessionEnded), "{first:?}");
+    assert!(browser.session_id().await.is_none());
+
+    state.lock().expect("state").refuse_connections = false;
+    browser.snapshot().await.expect("the new session answers");
+    assert_eq!(browser.session_id().await.as_deref(), Some("sess-18b"));
+    browser.close().await.expect("close");
+}
+
+/// A browser that accepts the TCP connection and never answers the handshake.
+#[tokio::test]
+async fn a_connect_that_never_completes_times_out() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = silent.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let browser = browser(vec![start_reply(port, "sess-19"), stop_reply()])
+        .connect_timeout(Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let error = browser.snapshot().await.expect_err("the connect times out");
+    assert!(matches!(error, BrowserError::Connect(_)), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        browser.session_id().await.is_none(),
+        "the failed session was stopped"
+    );
+}
+
+#[tokio::test]
+async fn timeouts_and_load_limits_are_checked_before_any_aws_call() {
+    let long_load = browser(vec![]).load_timeout(Duration::from_secs(3_600));
+    assert!(matches!(
+        long_load.snapshot().await,
+        Err(BrowserError::InvalidInput(_))
+    ));
+    let zero_call = browser(vec![]).aws_call_timeout(Duration::ZERO);
+    assert!(matches!(
+        zero_call.snapshot().await,
+        Err(BrowserError::InvalidInput(_))
+    ));
 }
 
 #[tokio::test]

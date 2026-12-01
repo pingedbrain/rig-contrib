@@ -4,7 +4,6 @@
 //! the first action, and later actions reuse it. Each action returns the page
 //! state: the URL, the title, and an accessibility snapshot whose refs the next
 //! action uses.
-#![allow(clippy::indexing_slicing)] // serde_json's Value index never panics: a missing key is null.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -32,6 +31,7 @@ use url::{Host, Url};
 use crate::cdp::Cdp;
 use crate::error::{BoxError, BrowserError};
 use crate::interpreter::{MAX_SESSION_TIMEOUT_SECONDS, is_session_gone};
+use crate::json::field;
 use crate::snapshot::{parse_ref, render};
 use crate::url_policy::UrlPolicy;
 
@@ -50,8 +50,14 @@ const MAX_TEXT_CHARS: usize = 10_000;
 /// How long a click or submit waits for a page load to start.
 const LOAD_START_WAIT: Duration = Duration::from_millis(500);
 
+/// The longest `load_timeout` the builder accepts.
+const MAX_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest `aws_call_timeout` or `connect_timeout` the builder accepts.
+const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// The page state an action returns.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct PageState {
     /// The address of the page now.
@@ -66,6 +72,23 @@ pub struct PageState {
     pub dialog: Option<String>,
     /// The untrusted-content notice.
     pub notice: String,
+}
+
+impl std::fmt::Debug for PageState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The page content is left out whatever `record_content` says.
+        f.debug_struct("PageState")
+            .field("url", &"<redacted>")
+            .field("title", &"<redacted>")
+            .field(
+                "snapshot",
+                &format_args!("<{} characters redacted>", self.snapshot.chars().count()),
+            )
+            .field("truncated", &self.truncated)
+            .field("dialog", &self.dialog.as_ref().map(|_| "<redacted>"))
+            .field("notice", &self.notice)
+            .finish()
+    }
 }
 
 /// A browser that runs pages in AWS Bedrock AgentCore.
@@ -85,6 +108,8 @@ pub struct Browser {
     viewport: (u32, u32),
     max_snapshot_chars: usize,
     load_timeout: Duration,
+    aws_call_timeout: Duration,
+    connect_timeout: Duration,
     allow_hosts: Vec<String>,
     deny_hosts: Vec<String>,
     name: Option<String>,
@@ -148,6 +173,8 @@ impl std::fmt::Debug for Browser {
             .field("viewport", &self.viewport)
             .field("max_snapshot_chars", &self.max_snapshot_chars)
             .field("load_timeout", &self.load_timeout)
+            .field("aws_call_timeout", &self.aws_call_timeout)
+            .field("connect_timeout", &self.connect_timeout)
             .field("allow_hosts", &self.allow_hosts)
             .field("deny_hosts", &self.deny_hosts)
             .field("name", &self.name)
@@ -191,6 +218,8 @@ impl Browser {
             viewport: (1280, 800),
             max_snapshot_chars: 20_000,
             load_timeout: Duration::from_secs(15),
+            aws_call_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(20),
             allow_hosts: Vec::new(),
             deny_hosts: Vec::new(),
             name: None,
@@ -245,10 +274,31 @@ impl Browser {
         self
     }
 
-    /// Sets how long to wait for a page load before taking the snapshot. Defaults to 15 seconds.
+    /// Sets how long to wait for a page load before taking the snapshot. Defaults to 15
+    /// seconds, and at most 60. A longer value fails with [`BrowserError::InvalidInput`]
+    /// before any AWS call.
     #[must_use]
     pub fn load_timeout(mut self, timeout: Duration) -> Self {
         self.load_timeout = timeout;
+        self
+    }
+
+    /// Sets how long one AWS API call may take before it is abandoned: starting,
+    /// reading the status and stopping the session, and reading the credentials.
+    /// Defaults to 30 seconds, and at most 300. Zero or a longer value fails with
+    /// [`BrowserError::InvalidInput`] before any AWS call.
+    #[must_use]
+    pub fn aws_call_timeout(mut self, timeout: Duration) -> Self {
+        self.aws_call_timeout = timeout;
+        self
+    }
+
+    /// Sets how long opening the browser connection may take, including attaching
+    /// to the page. Defaults to 20 seconds, and at most 300. Zero or a longer value
+    /// fails with [`BrowserError::InvalidInput`] before any AWS call.
+    #[must_use]
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
         self
     }
 
@@ -388,14 +438,22 @@ impl Browser {
         let Some(active) = slot.take() else {
             return Ok(());
         };
-        let stopped = self
+        let call = self
             .session
             .client
             .stop_browser_session()
             .browser_identifier(&active.identifier)
             .session_id(&active.session_id)
-            .send()
-            .await;
+            .send();
+        let stopped = match tokio::time::timeout(self.aws_call_timeout, call).await {
+            Ok(stopped) => stopped,
+            Err(_) => {
+                *slot = Some(active);
+                return Err(BrowserError::Stop(text_error(
+                    "stopping the session timed out",
+                )));
+            }
+        };
         match stopped {
             Ok(_) => Ok(()),
             Err(error) if is_session_gone(&error) => Ok(()),
@@ -446,16 +504,29 @@ impl Browser {
 
     /// Runs one action. Starts the session if needed, and handles a dropped socket.
     async fn perform(&self, action: Action) -> Result<PageState, BrowserError> {
+        self.validate()?;
         let mut slot = self.session.active.lock().await;
         if slot.is_none() {
             *slot = Some(self.start().await?);
         }
+        let needs_connect = slot.as_ref().is_some_and(|active| active.cdp.is_none());
+        if needs_connect {
+            let endpoint = match slot.as_ref() {
+                Some(active) => active.endpoint.clone(),
+                None => return Err(BrowserError::SessionEnded),
+            };
+            match self.connect(&endpoint).await {
+                Ok(cdp) => {
+                    if let Some(active) = slot.as_mut() {
+                        active.cdp = Some(cdp);
+                    }
+                }
+                Err(error) => return Err(self.ended_or(&mut slot, error).await),
+            }
+        }
         let Some(active) = slot.as_mut() else {
             return Err(BrowserError::SessionEnded);
         };
-        if active.cdp.is_none() {
-            active.cdp = Some(self.connect(&active.endpoint).await?);
-        }
         let outcome = match active.cdp.as_mut() {
             Some(cdp) => self.dispatch(cdp, &mut active.refs, action).await,
             None => Err(BrowserError::Protocol(
@@ -466,34 +537,91 @@ impl Browser {
             Err(BrowserError::Connect(_)) => {
                 active.cdp = None;
                 active.refs.clear();
-                match self.status(&active.identifier, &active.session_id).await? {
-                    Status::Ended => {
+                let identifier = active.identifier.clone();
+                let session_id = active.session_id.clone();
+                let endpoint = active.endpoint.clone();
+                match self.status(&identifier, &session_id).await {
+                    Ok(Status::Ended) => {
                         *slot = None;
                         Err(BrowserError::SessionEnded)
                     }
-                    Status::Live => {
-                        // The session is alive: reconnect now, and let the model
-                        // take a new snapshot before it uses a ref again.
-                        active.cdp = Some(self.connect(&active.endpoint).await?);
-                        Err(BrowserError::Protocol(
-                            "the connection to the page dropped and was reopened; take a new snapshot before using a ref".into(),
-                        ))
-                    }
+                    Ok(Status::Live) => match self.connect(&endpoint).await {
+                        Ok(cdp) => {
+                            if let Some(active) = slot.as_mut() {
+                                active.cdp = Some(cdp);
+                            }
+                            // The session is alive: the connection is back, and the
+                            // model takes a new snapshot before it uses a ref again.
+                            Err(BrowserError::Protocol(
+                                "the connection to the page dropped and was reopened; take a new snapshot before using a ref".into(),
+                            ))
+                        }
+                        Err(error) => Err(self.ended_or(&mut slot, error).await),
+                    },
+                    Err(error) => Err(error),
                 }
             }
             other => other,
         }
     }
 
+    /// After a failed connect: when AWS says the session has ended, clears the
+    /// slot so the next action starts a new session, and reports that. Otherwise
+    /// returns the connect error unchanged.
+    async fn ended_or(&self, slot: &mut Option<Active>, error: BrowserError) -> BrowserError {
+        let Some((identifier, session_id)) = slot
+            .as_ref()
+            .map(|active| (active.identifier.clone(), active.session_id.clone()))
+        else {
+            return error;
+        };
+        match self.status(&identifier, &session_id).await {
+            Ok(Status::Ended) => {
+                *slot = None;
+                BrowserError::SessionEnded
+            }
+            _ => error,
+        }
+    }
+
+    /// Refuses settings AWS or the browser would not honour in practice.
+    fn validate(&self) -> Result<(), BrowserError> {
+        if self.load_timeout > MAX_LOAD_TIMEOUT {
+            return Err(BrowserError::InvalidInput(format!(
+                "load_timeout must be at most {} seconds",
+                MAX_LOAD_TIMEOUT.as_secs()
+            )));
+        }
+        for (name, value) in [
+            ("aws_call_timeout", self.aws_call_timeout),
+            ("connect_timeout", self.connect_timeout),
+        ] {
+            if value.is_zero() || value > MAX_CONNECT_TIMEOUT {
+                return Err(BrowserError::InvalidInput(format!(
+                    "{name} must be from 1 second to {} seconds",
+                    MAX_CONNECT_TIMEOUT.as_secs()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn status(&self, identifier: &str, session_id: &str) -> Result<Status, BrowserError> {
-        let answer = self
+        let call = self
             .session
             .client
             .get_browser_session()
             .browser_identifier(identifier)
             .session_id(session_id)
-            .send()
-            .await;
+            .send();
+        let answer = match tokio::time::timeout(self.aws_call_timeout, call).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                return Err(BrowserError::Connect(text_error(
+                    "checking the session status timed out",
+                )));
+            }
+        };
         match answer {
             Ok(output) if output.status() == Some(&BrowserSessionStatus::Terminated) => {
                 Ok(Status::Ended)
@@ -525,19 +653,27 @@ impl Browser {
         if let Some(name) = &self.name {
             request = request.name(name);
         }
-        let started = request
-            .send()
-            .await
-            .map_err(|error| BrowserError::Start(boxed(error)))?;
-        let stream = started
+        let started = match tokio::time::timeout(self.aws_call_timeout, request.send()).await {
+            Ok(started) => started.map_err(|error| BrowserError::Start(boxed(error)))?,
+            Err(_) => {
+                return Err(BrowserError::Start(text_error(
+                    "starting the session timed out",
+                )));
+            }
+        };
+        let Some(stream) = started
             .streams()
             .and_then(|streams| streams.automation_stream())
-            .ok_or_else(|| {
-                BrowserError::Connect(text_error("the session has no automation stream"))
-            })?;
+        else {
+            self.stop_quietly(&self.identifier, started.session_id())
+                .await;
+            return Err(BrowserError::Connect(text_error(
+                "the session has no automation stream",
+            )));
+        };
         if !matches!(stream.stream_status(), AutomationStreamStatus::Enabled) {
-            let session_id = started.session_id().to_owned();
-            self.stop_quietly(&self.identifier, &session_id).await;
+            self.stop_quietly(&self.identifier, started.session_id())
+                .await;
             return Err(BrowserError::Connect(text_error(
                 "the automation stream is disabled",
             )));
@@ -563,21 +699,31 @@ impl Browser {
     }
 
     async fn stop_quietly(&self, identifier: &str, session_id: &str) {
-        let stopped = self
+        let call = self
             .session
             .client
             .stop_browser_session()
             .browser_identifier(identifier)
             .session_id(session_id)
-            .send()
-            .await;
-        if stopped.is_err() {
-            tracing::debug!("stop of a browser session that failed to connect did not succeed");
+            .send();
+        match tokio::time::timeout(self.aws_call_timeout, call).await {
+            Ok(Ok(_)) => {}
+            _ => tracing::debug!("best-effort stop of a browser session did not succeed"),
+        }
+    }
+
+    /// Opens the automation WebSocket within `connect_timeout`.
+    async fn connect(&self, endpoint: &str) -> Result<Cdp, BrowserError> {
+        match tokio::time::timeout(self.connect_timeout, self.connect_once(endpoint)).await {
+            Ok(result) => result,
+            Err(_) => Err(BrowserError::Connect(text_error(
+                "connecting to the browser timed out",
+            ))),
         }
     }
 
     /// Opens the automation WebSocket with SigV4 headers, then attaches to the page.
-    async fn connect(&self, endpoint: &str) -> Result<Cdp, BrowserError> {
+    async fn connect_once(&self, endpoint: &str) -> Result<Cdp, BrowserError> {
         let url = Url::parse(endpoint).map_err(|_| {
             BrowserError::Connect(text_error("the automation endpoint is not a URL"))
         })?;
@@ -601,11 +747,19 @@ impl Browser {
             .signing
             .as_ref()
             .ok_or_else(|| BrowserError::Connect(text_error("no AWS credentials or region")))?;
-        let credentials = signing
-            .credentials
-            .provide_credentials()
-            .await
-            .map_err(|error| BrowserError::Connect(boxed(error)))?;
+        let credentials = match tokio::time::timeout(
+            self.aws_call_timeout,
+            signing.credentials.provide_credentials(),
+        )
+        .await
+        {
+            Ok(credentials) => credentials.map_err(|error| BrowserError::Connect(boxed(error)))?,
+            Err(_) => {
+                return Err(BrowserError::Connect(text_error(
+                    "reading the AWS credentials timed out",
+                )));
+            }
+        };
         let instructions = sign_upgrade(&url, &signing.region, &credentials, SystemTime::now())?;
         let mut request = endpoint
             .into_client_request()
@@ -628,7 +782,7 @@ impl Browser {
                 refs.clear();
                 cdp.clear_seen();
                 let navigated = cdp.call("Page.navigate", json!({ "url": url })).await?;
-                let error_text = navigated["errorText"].as_str().unwrap_or("");
+                let error_text = field(&navigated, "errorText").as_str().unwrap_or("");
                 if !error_text.is_empty() {
                     return Err(BrowserError::LoadFailed(error_text.to_owned()));
                 }
@@ -701,7 +855,7 @@ impl Browser {
                 }
                 let entry = entries
                     .get(index - 1)
-                    .and_then(|entry| entry["id"].as_i64())
+                    .and_then(|entry| field(entry, "id").as_i64())
                     .ok_or_else(|| {
                         BrowserError::Protocol("the history has no such entry".into())
                     })?;
@@ -722,7 +876,7 @@ impl Browser {
             .call("DOM.getContentQuads", json!({ "backendNodeId": id }))
             .await
             .map_err(stale)?;
-        let quad = quads["quads"]
+        let quad = field(&quads, "quads")
             .as_array()
             .and_then(|quads| quads.first())
             .and_then(Value::as_array)
@@ -742,7 +896,7 @@ impl Browser {
             .call("DOM.resolveNode", json!({ "backendNodeId": id }))
             .await
             .map_err(stale)?;
-        node["object"]["objectId"]
+        field(field(&node, "object"), "objectId")
             .as_str()
             .map(str::to_owned)
             .ok_or(BrowserError::StaleRef)
@@ -771,11 +925,11 @@ impl Browser {
         let (index, entries) = history_entries(&history)?;
         let entry = entries.get(index);
         let url = entry
-            .and_then(|entry| entry["url"].as_str())
+            .and_then(|entry| field(entry, "url").as_str())
             .unwrap_or("")
             .to_owned();
         let title = entry
-            .and_then(|entry| entry["title"].as_str())
+            .and_then(|entry| field(entry, "title").as_str())
             .unwrap_or("")
             .to_owned();
         let refused = if url == "about:blank" {
@@ -815,11 +969,11 @@ async fn follow_new_tab(cdp: &mut Cdp, refs: &mut HashSet<i64>) -> Result<(), Br
 
 /// The index of the current history entry and the entries.
 fn history_entries(history: &Value) -> Result<(usize, &[Value]), BrowserError> {
-    let index = history["currentIndex"]
+    let index = field(history, "currentIndex")
         .as_u64()
         .and_then(|index| usize::try_from(index).ok())
         .ok_or_else(|| BrowserError::Protocol("the history has no current entry".into()))?;
-    let entries = history["entries"]
+    let entries = field(history, "entries")
         .as_array()
         .map(Vec::as_slice)
         .ok_or_else(|| BrowserError::Protocol("the history has no entries".into()))?;
@@ -975,12 +1129,21 @@ mod tests {
     }
 
     #[test]
-    fn a_session_token_adds_its_header() {
+    fn a_session_token_adds_its_header_and_is_signed() {
         let headers = signed(Some("token-value"));
         assert!(
             headers
                 .iter()
                 .any(|(name, value)| name == "x-amz-security-token" && value == "token-value")
+        );
+        let authorization = headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert!(
+            authorization.contains("SignedHeaders=host;x-amz-date;x-amz-security-token"),
+            "{authorization}"
         );
     }
 }

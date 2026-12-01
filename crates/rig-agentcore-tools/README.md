@@ -101,15 +101,25 @@ has gone from the page gives a "no longer on the page" message. The snapshot is 
   stops it, and dropping the last clone stops it in the background when a Tokio runtime is
   running. AWS also ends it at its timeout.
 - **Timeout:** `session_timeout` defaults to 900 seconds. AWS takes whole seconds from 1
-  to 28,800, and the value is checked before any AWS call. AWS counts the timeout as a
-  time-to-live: the session ends at that time even while in use. Calls after that get
+  to 28,800 (8 hours), and the value is checked before any AWS call. AWS's API reference
+  gives a service default of 3,600 seconds, but this crate always sends its own value.
+  AWS documents the timeout as a time-to-live: the session ends at that time "regardless of
+  ongoing activity". AWS recommends a minimum of 60 seconds. Calls after the end get
   "The browser session ended", and the next action starts a new session.
 - **Viewport:** 1280 by 800 by default. AWS takes a width from 800 to 1920 and a height from
   600 to 1080.
 - **Builder:** `identifier`, `session_timeout`, `viewport`, `max_snapshot_chars`,
-  `load_timeout` (15 seconds by default), `allow_hosts`, `deny_hosts`, `name`, and
-  `record_content` (off by default). `Browser::new(&SdkConfig)` takes a configuration you
-  load yourself.
+  `load_timeout` (15 seconds by default, at most 60), `aws_call_timeout` (30 seconds by
+  default, at most 300), `connect_timeout` (20 seconds by default, at most 300),
+  `allow_hosts`, `deny_hosts`, `name`, and `record_content` (off by default).
+  `Browser::new(&SdkConfig)` takes a configuration you load yourself. A value outside these
+  limits fails with `InvalidInput` before any AWS call.
+- **Timeouts:** each AWS API call (start, status, stop, reading the credentials) is
+  abandoned after `aws_call_timeout`. Opening the connection, including attaching to the
+  page, is abandoned after `connect_timeout`. A session that fails to connect is stopped.
+- **Connection limits:** the automation WebSocket accepts messages up to 16 MiB and frames
+  up to 4 MiB. A larger message closes the connection, and the next action reconnects or
+  reports the session as ended.
 - **Not in v1:** screenshots, `InvokeBrowser` (native dialogs and desktop actions), live
   view and human takeover, profiles that keep cookies, and downloads and uploads (denied).
 
@@ -121,10 +131,12 @@ has gone from the page gives a "no longer on the page" message. The snapshot is 
   tools to an agent that also holds sensitive tools without a human in the loop.
 - **URL policy is not a hard boundary.** It refuses non-http(s) schemes, URLs with
   credentials, `localhost`, and IP-literal private, loopback, link-local, CGNAT and
-  multicast addresses (including the instance metadata address). It checks the URL on
-  navigate and again after each action, and sends a page outside the policy to
-  `about:blank`. It does not filter the page's own redirects, scripts or subresource
-  requests, and DNS names resolve inside AWS. For a hard boundary, use Chrome enterprise
+  multicast addresses (including the instance metadata address). It checks the URL before a
+  navigate request is sent. Redirects are not checked before they are followed: the browser
+  follows them, and the final URL is checked after the page has loaded. If that URL is outside
+  the policy, the browser goes to `about:blank` and the tool returns an error. The request
+  to the refused address has already been sent by then. The policy also does not filter the
+  page's scripts or subresource requests, and DNS names resolve inside AWS. For a hard boundary, use Chrome enterprise
   policies (`URLAllowlist` / `URLBlocklist`) on a custom browser, as described in
   [AWS's blog on controlling where agents browse](https://aws.amazon.com/blogs/machine-learning/control-where-your-ai-agents-can-browse-with-chrome-enterprise-policies-on-amazon-bedrock-agentcore/).
 - **Isolation.** The browser runs in an AWS microVM, not on the host. Each session starts
@@ -133,13 +145,17 @@ has gone from the page gives a "no longer on the page" message. The snapshot is 
 - **Logging.** The live-view and automation endpoints, the signed headers and the page
   content stay out of the logs. URLs, typed text and snapshots reach the tracing spans only
   with `record_content(true)`. Typed text can be a password.
-- **Proxies.** `HTTPS_PROXY` is not honored. The automation WebSocket connects directly, so
-  a host that reaches AWS only through a proxy cannot use the browser tools.
+- **Proxies.** Only the automation WebSocket ignores `HTTPS_PROXY`: it connects directly, so
+  a host that reaches AWS only through a proxy cannot use the browser tools. Calls to the
+  AgentCore API go through the AWS SDK's HTTP client, so their proxy handling is the SDK's.
 
 ### Cost and permissions
 
-A browser session is billed per second for CPU and peak memory, from start to termination,
-and includes idle time, plus data transfer. A session left running keeps costing until it
+AWS bills the browser per second: for the CPU the session uses, and for the peak memory it
+reaches, from microVM boot until termination. The memory charge has a 128 MB minimum. CPU is
+not billed while the session waits on I/O with no other process running. Data transfer is
+billed at standard EC2 rates. Browser profiles, which this crate does not create, add S3
+storage charges. A session left running keeps costing until it
 stops, so call `close()` when a conversation ends. Check the
 [AgentCore pricing page](https://aws.amazon.com/bedrock/agentcore/pricing/).
 

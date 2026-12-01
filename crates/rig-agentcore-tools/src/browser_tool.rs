@@ -158,8 +158,8 @@ impl Tool for BrowserClick {
     }
 }
 
-/// Arguments of [`BrowserType`].
-#[derive(Debug, Deserialize, JsonSchema)]
+/// Arguments of [`BrowserType`]. Debug output hides the text, which can be a password.
+#[derive(Deserialize, JsonSchema)]
 pub struct BrowserTypeArgs {
     /// The ref of the text field, from the latest snapshot, such as `e31`.
     #[serde(rename = "ref")]
@@ -169,6 +169,19 @@ pub struct BrowserTypeArgs {
     /// Press Enter after typing, to submit a form or a search. Defaults to false.
     #[serde(default)]
     pub submit: bool,
+}
+
+impl std::fmt::Debug for BrowserTypeArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserTypeArgs")
+            .field("element_ref", &self.element_ref)
+            .field(
+                "text",
+                &format_args!("<{} characters redacted>", self.text.chars().count()),
+            )
+            .field("submit", &self.submit)
+            .finish()
+    }
 }
 
 /// Types text into a field of the page by its ref.

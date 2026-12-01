@@ -81,7 +81,7 @@ fn matches(host: &str, pattern: &str) -> bool {
 }
 
 fn is_private_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
@@ -90,16 +90,24 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         // Carrier-grade NAT, 100.64.0.0/10.
         || (a == 100 && (b & 0xc0) == 64)
+        // IETF protocol assignments, 192.0.0.0/24.
+        || (a == 192 && b == 0 && c == 0)
+        // Benchmarking, 198.18.0.0/15.
+        || (a == 198 && (b & 0xfe) == 18)
 }
 
 fn is_private_v6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_private_v4(mapped);
+    // ::1 and :: are not IPv4 addresses for to_ipv4, so they are checked first.
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
     }
-    let first = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
+    // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses are
+    // judged by their IPv4 address.
+    if let Some(v4) = ip.to_ipv4() {
+        return is_private_v4(v4);
+    }
+    let [first, ..] = ip.segments();
+    ip.is_multicast()
         // Unique local, fc00::/7 (AWS's fd00:ec2::254 is inside it).
         || (first & 0xfe00) == 0xfc00
         // Link-local, fe80::/10.
@@ -165,6 +173,21 @@ mod tests {
         }
         assert!(allowed(&policy, "http://[2606:4700::1111]/"));
         assert!(allowed(&policy, "http://8.8.8.8/"));
+    }
+
+    #[test]
+    fn ipv4_compatible_and_reserved_ranges_are_refused() {
+        let policy = UrlPolicy::default();
+        for url in [
+            "http://[::169.254.169.254]/",
+            "http://[::127.0.0.1]/",
+            "http://192.0.0.8/",
+            "http://198.18.0.1/",
+            "http://198.19.255.1/",
+        ] {
+            assert!(!allowed(&policy, url), "{url} should be refused");
+        }
+        assert!(allowed(&policy, "http://198.20.0.1/"));
     }
 
     #[test]
