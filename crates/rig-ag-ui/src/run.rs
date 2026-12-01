@@ -36,9 +36,10 @@ pub(crate) struct Shared {
     pub(crate) reasoning: bool,
 }
 
-/// Reported for a backend call that did not run because the run stopped for
-/// a frontend tool first.
-const NOT_RUN: &str = "The tool did not run: the run stopped for a frontend tool first.";
+/// Reported for a backend call with no output when the run stopped for
+/// a frontend tool. Worded with care: a call that ran and produced no output
+/// also gets it.
+const NOT_RUN: &str = "No result was reported: the run stopped for a frontend tool first, so this call most likely did not run.";
 
 /// A call the run started and has not answered yet.
 #[derive(Debug)]

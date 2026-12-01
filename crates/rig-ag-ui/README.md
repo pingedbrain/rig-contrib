@@ -66,7 +66,8 @@ and JSON schema. The body never runs. How a run with frontend tools behaves:
   `tool_concurrency` to 1. Calls run in the order the model made them.
 - **A frontend call stops the run.** The server denies its dispatch, so the tool body never
   runs. Calls before it in the batch have run, and their outputs are streamed as results.
-  Calls after it did not run; each is answered with a result that says so, and the model can
+  Calls after it most likely did not run; each is answered with a result that says so (a call
+  that ran with no output gets the same answer), and the model can
   call it again in a later run.
 - **Only frontend calls are pending.** The run ends with `RUN_FINISHED`, success, and
   `outcome.pendingToolCallIds` lists the frontend calls the client must answer. The client
