@@ -105,6 +105,8 @@ async fn a_non_loopback_host_warns_once_and_loopback_never_does() -> anyhow::Res
     ensure!(card_status(&url, &format!("localhost:{port}")).await? == 200);
     ensure!(card_status(&url, &format!("127.0.0.1:{port}")).await? == 200);
     ensure!(card_status(&url, &format!("[::1]:{port}")).await? == 200);
+    ensure!(card_status(&url, "localhost").await? == 200);
+    ensure!(card_status(&url, "[::1]").await? == 200);
     ensure!(
         host_warnings(&capture).is_empty(),
         "{:?}",
@@ -126,8 +128,8 @@ async fn a_non_loopback_host_warns_once_and_loopback_never_does() -> anyhow::Res
         .iter()
         .find_map(|event| event.fields.get("host").and_then(|value| value.as_str()))
         .unwrap_or_default();
-    // The value is recorded with Debug, so its quotes are in `shown`; count the host's own characters.
-    ensure!(shown.matches('a').count() == 64, "{shown}");
+    // Debug-quoted, so the expected value is the 64 clipped characters in quotes.
+    ensure!(shown == format!("\"{}\"", "a".repeat(64)), "{shown}");
     Ok(())
 }
 
