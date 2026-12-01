@@ -22,3 +22,22 @@ allow = [
     "CDLA-Permissive-2.0",
     "BSL-1.0",
 ]
+
+# rig-web reads articles with dom_smoothie, which pulls in the css parser crates
+# from Servo (MPL-2.0, file-level copyleft). Only these four crates are allowed,
+# and only as unmodified dependencies. Remove the entries if dom_smoothie changes.
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser-macros"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "dtoa-short"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "selectors"
