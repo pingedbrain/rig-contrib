@@ -177,6 +177,11 @@ rebinding to reach a local server this way, so set `allowed_hosts` to the names 
 (`localhost`, your public host name). An entry without a port matches any port; `host:port`
 matches only that port. Unset, the `Host` header is not checked.
 
+Rig 0.48 changes the default: a server will answer only `localhost`, `127.0.0.1` and `[::1]`
+unless you call `allowed_hosts(...)` or `allow_any_host()`. Until then, a server with neither
+call logs one warning, the first time it gets a request for another host. Call `allow_any_host()`
+to keep answering any host and silence the warning. If you call both, the last call wins.
+
 Finished tasks are a different case: the default store keeps them all, so memory grows with
 every task. Set `terminal_task_limit` to purge the oldest finished tasks. A purged task
 answers `GetTask` with `TaskNotFound`. Running tasks are never purged. It is off by default
