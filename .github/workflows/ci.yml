@@ -64,9 +64,6 @@ jobs:
       - uses: actions/checkout@v4
       # Compares every workspace crate with its latest version on crates.io.
       - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
-        # rig-web and rig-agentcore-tools are not on crates.io yet; remove them from this list after their first release.
-        with:
-          exclude: rig-web,rig-agentcore-tools
 
   interop-a2a:
     name: "rig-a2a interop (Strands 1.66 / A2A v0.3, a2a-sdk 1.x / A2A v1.0)"
