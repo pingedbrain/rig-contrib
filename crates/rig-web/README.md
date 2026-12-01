@@ -11,6 +11,8 @@ Web fetch and search tools for [Rig](https://github.com/0xPlaygrounds/rig) agent
   special-purpose addresses, checks every address the name resolves to, and connects only to the vetted ones.
   See [Security](#security).
 
+The examples need `rig-agent` and `rig-core` next to `rig-web`, for the agent and the model types.
+
 ```rust
 use rig_web::{Tavily, WebFetch, WebSearch};
 
@@ -52,6 +54,8 @@ Targets Rig 0.47. Native only (no wasm).
 | `allow_private_networks` | off | Turns the address guard off. Dangerous, see below |
 | `use_env_proxy` | off | Reads `HTTP_PROXY` and friends. A proxy resolves names itself |
 
+A non-2xx response is returned, not an error. `status` is the code, and `content` is the body of that page.
+
 The tool result is a JSON object: `final_url`, `status`, `content_type`, `title`, `format` (`markdown` or
 `text`), `content`, `truncated` and `notice`.
 
@@ -80,12 +84,13 @@ A host is refused when any of its addresses is in one of these ranges:
 | Multicast | `224.0.0.0/4`, `ff00::/8` |
 | Documentation | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32` |
 | Benchmarking | `198.18.0.0/15`, `2001:2::/48` |
-| Reserved | `192.0.0.0/24`, `240.0.0.0/4`, `100::/64`, `fec0::/10` |
+| Reserved | `192.0.0.0/24`, `240.0.0.0/4`, `100::/64`, `fec0::/10`, Teredo `2001::/32`, NAT64 local use `64:ff9b:1::/48` |
 | Embedded IPv4 | IPv4-mapped `::ffff:0:0/96`, IPv4-compatible `::/96`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`, when the IPv4 address they carry is blocked |
 
 Also refused before any request:
 
 - schemes other than `http` and `https`;
+- host names are compared without a trailing dot, so `example.com.` is `example.com`;
 - URLs with a user name or password;
 - hosts that do not match `allow_hosts`, or match `deny_hosts`.
 
@@ -103,7 +108,9 @@ How it works:
 - Connections made through a proxy (`use_env_proxy`) are resolved by the proxy, so the pinning does not apply.
 - Connections kept alive in the pool are reused without a new lookup. A reused connection was vetted when it
   opened.
-- Teredo (`2001::/32`) and other transition prefixes are not checked, apart from the ones listed above.
+- The time limit cancels the request, not the HTML extraction. Extraction runs on a blocking thread and ends on
+  its own. The byte cap bounds the work it does.
+- Only the transition prefixes listed above are checked. Other ones are allowed, unless the IPv4 address they carry is blocked.
 - The guard checks addresses, not content. A public page can still link to anything, and the model can still
   be told to fetch it.
 - Response charset is ignored: bodies are decoded as UTF-8, with invalid bytes replaced.

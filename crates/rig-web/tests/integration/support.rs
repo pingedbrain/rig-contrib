@@ -72,6 +72,23 @@ pub fn site() -> Router {
             ),
         )
         .route(
+            "/missing",
+            get(|| async {
+                (StatusCode::NOT_FOUND, body("text/plain", "no such page")).into_response()
+            }),
+        )
+        .route(
+            "/redirect",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::BTreeMap<String, String>,
+                >| async move {
+                    let to = q.get("to").cloned().unwrap_or_default();
+                    (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
+                },
+            ),
+        )
+        .route(
             "/slow",
             get(|| async {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;

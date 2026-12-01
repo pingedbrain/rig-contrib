@@ -96,6 +96,9 @@ fn base_url(provider: &'static str, raw: &str, default: &str) -> Result<url::Url
     if !matches!(url.scheme(), "http" | "https") {
         return Err(SearchError::InvalidBaseUrl { provider });
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(SearchError::BaseUrlCredentials { provider });
+    }
     Ok(url)
 }
 

@@ -43,7 +43,8 @@ pub enum BlockedRange {
     /// `198.18.0.0/15` and `2001:2::/48`.
     Benchmarking,
     /// `192.0.0.0/24` (IETF protocol assignments), `240.0.0.0/4` (reserved),
-    /// `100::/64` (discard), `fec0::/10` (deprecated site-local).
+    /// `100::/64` (discard), `fec0::/10` (deprecated site-local), `2001::/32`
+    /// (Teredo) and `64:ff9b:1::/48` (NAT64 local use).
     Reserved,
     /// An IPv4 address carried inside an IPv6 address (`::ffff:0:0/96`,
     /// `::a.b.c.d`, `64:ff9b::/96`, `2002::/16`) whose embedded IPv4 address
@@ -154,6 +155,10 @@ fn blocked_v6(ip: Ipv6Addr) -> Option<BlockedRange> {
     if s0 == 0x0100 && [s1, s2, s3] == [0; 3] {
         return Some(BlockedRange::Reserved);
     }
+    // Teredo tunnels (2001::/32) and the NAT64 local-use prefix (64:ff9b:1::/48).
+    if (s0 == 0x2001 && s1 == 0) || (s0 == 0x64 && s1 == 0xff9b && s2 == 1) {
+        return Some(BlockedRange::Reserved);
+    }
     None
 }
 
@@ -185,14 +190,17 @@ pub(crate) fn check_url(url: &Url, policy: &Policy) -> Result<(), WebError> {
         .ok_or_else(|| WebError::InvalidUrl("the URL has no host".to_owned()))?;
     match host {
         Host::Domain(name) => {
+            // `example.com.` and `example.com` name the same host; a trailing
+            // dot must not slip past the host lists or the localhost check.
             let lower = name.to_ascii_lowercase();
+            let lower = lower.trim_end_matches('.');
             if !policy.allow_private && (lower == "localhost" || lower.ends_with(".localhost")) {
                 return Err(WebError::Blocked {
-                    host: name.to_owned(),
+                    host: lower.to_owned(),
                     range: BlockedRange::Loopback,
                 });
             }
-            policy.check_host(&lower)?;
+            policy.check_host(lower)?;
         }
         Host::Ipv4(v4) => {
             policy.check_host(&v4.to_string())?;
@@ -274,18 +282,33 @@ impl Policy {
     }
 }
 
+/// A fixed answer for one host name, for tests: the address, and whether the
+/// guard still vets it.
+pub(crate) type Override = (SocketAddr, bool);
+
 /// DNS resolver for reqwest: resolves the name, vets every address, and returns
 /// only the allowed ones. reqwest connects to these addresses and no others.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct GuardedResolver {
     pub(crate) allow_private: bool,
+    pub(crate) overrides: std::collections::HashMap<String, Override>,
 }
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow_private = self.allow_private;
         let host = name.as_str().to_owned();
+        let fixed = self.overrides.get(&host).copied();
         Box::pin(async move {
+            if let Some((addr, vetted)) = fixed {
+                let addrs = if vetted {
+                    vet_addrs(&host, vec![addr], allow_private)?
+                } else {
+                    vec![addr]
+                };
+                let addrs: Addrs = Box::new(addrs.into_iter());
+                return Ok(addrs);
+            }
             let found: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
             let vetted = vet_addrs(&host, found, allow_private)?;
@@ -398,11 +421,48 @@ mod tests {
     }
 
     #[test]
-    fn redirect_hop_to_a_private_name_is_refused_without_the_switch() {
-        // A hop reaches vetting through its name. Here the name resolves to
-        // loopback, so the same check that the resolver runs refuses it.
+    fn teredo_and_nat64_local_use_are_reserved() {
+        assert_eq!(range("2001::1"), Some(BlockedRange::Reserved));
+        assert_eq!(range("2001:0:4136:e378::1"), Some(BlockedRange::Reserved));
+        assert_eq!(range("64:ff9b:1::1"), Some(BlockedRange::Reserved));
+        assert_eq!(range("2001:4860::1"), None);
+    }
+
+    #[test]
+    fn vet_addrs_refuses_a_name_that_resolves_to_loopback() {
         let loopback: SocketAddr = "127.0.0.1:0".parse().expect("addr");
         let err = vet_addrs("rebind.example", vec![loopback], false).err();
         assert!(matches!(err, Some(WebError::Blocked { .. })));
+    }
+
+    #[test]
+    fn trailing_dot_names_are_checked_like_the_bare_name() {
+        let deny = Policy {
+            deny_hosts: vec!["example.com".to_owned()],
+            ..Policy::default()
+        };
+        let url = Url::parse("https://docs.example.com./").expect("url");
+        assert!(matches!(
+            check_url(&url, &deny),
+            Err(WebError::HostDenied(_))
+        ));
+
+        let url = Url::parse("http://localhost./").expect("url");
+        assert!(matches!(
+            check_url(&url, &Policy::default()),
+            Err(WebError::Blocked { .. })
+        ));
+
+        let allow = Policy {
+            allow_hosts: Some(vec!["docs.rs".to_owned()]),
+            ..Policy::default()
+        };
+        let url = Url::parse("https://docs.rs./").expect("url");
+        assert!(check_url(&url, &allow).is_ok());
+        let url = Url::parse("https://example.org./").expect("url");
+        assert!(matches!(
+            check_url(&url, &allow),
+            Err(WebError::HostDenied(_))
+        ));
     }
 }

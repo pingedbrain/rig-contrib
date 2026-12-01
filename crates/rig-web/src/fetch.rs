@@ -1,5 +1,7 @@
 //! The `web_fetch` tool: a guarded GET with size, time and type limits.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use url::Url;
 
 use crate::UNTRUSTED_NOTICE;
 use crate::error::WebError;
-use crate::guard::{GuardedResolver, Policy, check_url};
+use crate::guard::{GuardedResolver, Override, Policy, check_url};
 
 /// Content types fetched by default.
 const DEFAULT_CONTENT_TYPES: &[&str] = &[
@@ -35,6 +37,7 @@ pub struct WebFetchBuilder {
     max_output_chars: usize,
     policy: Policy,
     use_env_proxy: bool,
+    overrides: HashMap<String, Override>,
 }
 
 impl Default for WebFetchBuilder {
@@ -50,6 +53,7 @@ impl Default for WebFetchBuilder {
             max_output_chars: 40_000,
             policy: Policy::default(),
             use_env_proxy: false,
+            overrides: HashMap::new(),
         }
     }
 }
@@ -133,6 +137,17 @@ impl WebFetchBuilder {
         self
     }
 
+    /// Test seam: answers DNS for `host` with `addr`, instead of the system
+    /// resolver. With `vetted` false the address is used as it is, which lets a
+    /// test make a first hop reach a local server. With `vetted` true the guard
+    /// vets the address like any other answer. Not for production use.
+    #[doc(hidden)]
+    pub fn resolve_for_tests(mut self, host: &str, addr: SocketAddr, vetted: bool) -> Self {
+        self.overrides
+            .insert(host.to_ascii_lowercase(), (addr, vetted));
+        self
+    }
+
     /// Builds the tool.
     ///
     /// # Errors
@@ -144,6 +159,7 @@ impl WebFetchBuilder {
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(GuardedResolver {
                 allow_private: self.policy.allow_private,
+                overrides: self.overrides.clone(),
             }))
             .connect_timeout(self.timeout)
             .user_agent(concat!("rig-web/", env!("CARGO_PKG_VERSION")));
@@ -211,6 +227,11 @@ impl WebFetch {
     }
 
     /// Fetches `url` and returns the readable text of the page.
+    ///
+    /// A non-2xx response is not an error: the result carries its `status`
+    /// and the body of the error page. The content type check still applies.
+    /// The time limit cancels the request, but not the HTML extraction, which
+    /// runs on a blocking thread until it ends. The byte cap bounds that work.
     ///
     /// # Errors
     ///
@@ -358,12 +379,29 @@ fn html_title(html: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.to_owned())
 }
 
+/// Maps a transport error. A refusal from the guard (raised inside the DNS
+/// resolver, so it arrives wrapped in the error chain) keeps its own variant.
 fn map_reqwest(error: reqwest::Error) -> WebError {
     if error.is_timeout() {
-        WebError::Timeout
-    } else {
-        WebError::Http(error)
+        return WebError::Timeout;
     }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&error);
+    while let Some(err) = source {
+        if let Some(refusal) = err.downcast_ref::<WebError>() {
+            match refusal {
+                WebError::Blocked { host, range } => {
+                    return WebError::Blocked {
+                        host: host.clone(),
+                        range: *range,
+                    };
+                }
+                WebError::Dns(host) => return WebError::Dns(host.clone()),
+                _ => {}
+            }
+        }
+        source = err.source();
+    }
+    WebError::Http(error)
 }
 
 /// Arguments of `web_fetch`.
@@ -378,7 +416,8 @@ pub struct FetchArgs {
 pub struct FetchOutput {
     /// The URL after redirects.
     pub final_url: String,
-    /// The HTTP status code of the final response.
+    /// The HTTP status code of the final response. Any status is returned,
+    /// including 4xx and 5xx; `content` then holds the body of that response.
     pub status: u16,
     /// The content type, without parameters.
     pub content_type: String,

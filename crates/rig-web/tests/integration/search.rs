@@ -183,3 +183,29 @@ async fn empty_query_is_refused_before_any_request() {
         .expect_err("empty");
     assert!(matches!(err, WebError::EmptyQuery), "got {err:?}");
 }
+
+#[test]
+fn base_urls_with_credentials_are_refused() {
+    let err = SearXng::new("http://user:hunter2@127.0.0.1:9/").expect_err("credentials");
+    assert!(
+        matches!(err, SearchError::BaseUrlCredentials { .. }),
+        "got {err:?}"
+    );
+    assert!(!format!("{err}").contains("hunter2"));
+
+    let err = Tavily::new("k")
+        .expect("provider")
+        .with_base_url("https://u:hunter2@example.com/")
+        .expect_err("credentials");
+    assert!(
+        matches!(err, SearchError::BaseUrlCredentials { .. }),
+        "got {err:?}"
+    );
+    assert!(!format!("{err:?}").contains("hunter2"));
+
+    let err = Brave::new("k")
+        .expect("provider")
+        .with_base_url("https://example.com:hunter2@x/")
+        .expect_err("password only");
+    assert!(!format!("{err:?}").contains("hunter2"), "{err:?}");
+}

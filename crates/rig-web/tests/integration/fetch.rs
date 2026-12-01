@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use rig_web::{WebError, WebFetch};
+use url::Url;
 
 use crate::support::{site, spawn};
 
@@ -168,4 +169,85 @@ async fn host_names_resolve_through_the_guard_and_keep_the_port() {
         .await
         .expect("localhost with private networks allowed");
     assert_eq!(out.status, 200);
+}
+
+#[tokio::test]
+async fn non_2xx_status_is_returned_not_an_error() {
+    let addr = spawn(site()).await;
+    let fetch = local_fetch().build().expect("client builds");
+    let out = fetch
+        .fetch(&format!("http://{addr}/missing"))
+        .await
+        .expect("a 404 is a result");
+    assert_eq!(out.status, 404);
+    assert_eq!(out.content, "no such page");
+}
+
+/// Starts a server, then fetches `/redirect?to=<target>` through a first hop
+/// whose name the test maps to that server. The first hop is allowed without
+/// vetting, so the guard runs on the hop to `target` and nowhere else. The name
+/// `rebind.test` is vetted: it maps to the server's loopback address.
+async fn redirect_to(target: &str) -> Result<rig_web::FetchOutput, WebError> {
+    let addr = spawn(site()).await;
+    let fetch = WebFetch::builder()
+        .resolve_for_tests("allowed.test", addr, false)
+        .resolve_for_tests("rebind.test", addr, true)
+        .build()
+        .expect("client builds");
+    let target = target.replace("PORT", &addr.port().to_string());
+    let first = Url::parse_with_params(
+        &format!("http://allowed.test:{}/redirect", addr.port()),
+        &[("to", target.as_str())],
+    )
+    .expect("first hop URL");
+    fetch.fetch(first.as_str()).await
+}
+
+#[tokio::test]
+async fn redirect_hops_to_blocked_targets_are_refused() {
+    for target in [
+        "http://127.0.0.1:PORT/agent",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost:PORT/agent",
+        "http://[::1]:PORT/agent",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+    ] {
+        let err = redirect_to(target).await.expect_err(target);
+        assert!(
+            matches!(err, WebError::Blocked { .. }),
+            "redirect to {target} should be refused, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn redirect_to_a_name_resolving_to_loopback_is_refused_by_the_resolver() {
+    let err = redirect_to("http://rebind.test:PORT/agent")
+        .await
+        .expect_err("name resolving to loopback");
+    assert!(matches!(err, WebError::Blocked { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn redirect_to_an_allowed_target_is_followed() {
+    // Same first hop, but the target is the server itself through its name,
+    // with the name allowed unvetted: the chain completes.
+    let addr = spawn(site()).await;
+    let fetch = WebFetch::builder()
+        .resolve_for_tests("allowed.test", addr, false)
+        .resolve_for_tests("ok.test", addr, false)
+        .build()
+        .expect("client builds");
+    let target = format!("http://ok.test:{}/agent", addr.port());
+    let first = Url::parse_with_params(
+        &format!("http://allowed.test:{}/redirect", addr.port()),
+        &[("to", target.as_str())],
+    )
+    .expect("first hop URL");
+    let out = fetch.fetch(first.as_str()).await.expect("allowed redirect");
+    assert!(
+        out.final_url.starts_with("http://ok.test"),
+        "{}",
+        out.final_url
+    );
 }

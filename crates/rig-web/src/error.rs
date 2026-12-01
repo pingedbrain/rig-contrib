@@ -101,9 +101,16 @@ pub enum SearchError {
     /// The provider's API key or base URL is not set in the environment.
     #[error("environment variable {0} is not set")]
     MissingKey(&'static str),
-    /// The provider's base URL is not a valid URL.
+    /// The provider's base URL is not a valid http or https URL.
     #[error("invalid base URL for {provider}")]
     InvalidBaseUrl {
+        /// The provider name.
+        provider: &'static str,
+    },
+    /// The base URL carries a user name or password. Keys go in headers, never
+    /// in the URL, so such a URL is refused.
+    #[error("the base URL for {provider} must not contain a user name or password")]
+    BaseUrlCredentials {
         /// The provider name.
         provider: &'static str,
     },
