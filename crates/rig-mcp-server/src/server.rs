@@ -18,7 +18,7 @@ use rig_core::tool::{DynamicTool, Tool, ToolExecutionError, ToolOutput, tool_def
 use rig_memory::AsyncStore;
 use rig_memory::recent::{Recent, TokenBudget, view};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestMethod,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestMethod,
     CompleteRequestParams, CompleteResult, CompletionInfo, ContentBlock, GetPromptRequestParams,
     GetPromptResponse, GetPromptResult, Icon, Implementation, InitializeResult, JsonObject,
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
@@ -45,6 +45,9 @@ use crate::transport::DEFAULT_MAX_REQUEST_BYTES;
 pub const DEFAULT_MAX_CONCURRENT_CALLS: usize = 32;
 /// How long one agent run may take by default before it is stopped.
 pub const DEFAULT_MAX_RUN_DURATION: Duration = Duration::from_secs(600);
+/// How long clients may cache the fixed catalog (tools, prompts, resources and
+/// static resource reads) by default; see [`McpServer::list_ttl`].
+const DEFAULT_LIST_TTL: Duration = Duration::from_secs(60);
 
 /// Longest tool name MCP clients and model providers accept.
 const MAX_TOOL_NAME: usize = 64;
@@ -86,6 +89,7 @@ pub struct McpServer {
     window: Arc<dyn Recent>,
     slots: Arc<tokio::sync::Semaphore>,
     max_run: Duration,
+    list_ttl: Duration,
     pub(crate) bearer: Option<String>,
     pub(crate) allowed_hosts: Option<Vec<String>>,
     pub(crate) max_request_bytes: usize,
@@ -121,6 +125,7 @@ impl McpServer {
             window: Arc::new(TokenBudget::new(DEFAULT_HISTORY_TOKENS)),
             slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_CALLS)),
             max_run: DEFAULT_MAX_RUN_DURATION,
+            list_ttl: DEFAULT_LIST_TTL,
             bearer: None,
             allowed_hosts: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
@@ -349,6 +354,35 @@ impl McpServer {
     pub fn max_run_duration(mut self, max: Duration) -> Self {
         self.max_run = max;
         self
+    }
+
+    /// How long clients may cache what the server offers from its fixed
+    /// catalog: the `tools/list`, `prompts/list`, `resources/list` and
+    /// `resources/templates/list` results, and reads of static resources.
+    /// Defaults to one minute, so a restarted server is picked up soon.
+    /// Only sent to clients on protocol 2026-07-28 or later. Template reads
+    /// are never cached: their text comes from a callback. A TTL beyond
+    /// `u64::MAX` milliseconds is sent as `u64::MAX`.
+    #[must_use]
+    pub fn list_ttl(mut self, ttl: Duration) -> Self {
+        self.list_ttl = ttl;
+        self
+    }
+
+    /// The `(ttlMs, cacheScope)` hints for results from the fixed catalog.
+    ///
+    /// The catalog is fixed when the server is built and is the same for every
+    /// caller, so the result is `public`, unless a bearer token guards the
+    /// endpoint: then a shared cache could hand one caller's list to someone
+    /// without the token, so it is `private`.
+    fn catalog_hints(&self) -> (u64, CacheScope) {
+        let ttl_ms = u64::try_from(self.list_ttl.as_millis()).unwrap_or(u64::MAX);
+        let scope = if self.bearer.is_some() {
+            CacheScope::Private
+        } else {
+            CacheScope::Public
+        };
+        (ttl_ms, scope)
     }
 
     /// Offer a text resource at `uri`, read with `resources/read`. `mime_type`
@@ -891,6 +925,7 @@ impl ServerHandler for Handler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
+        let (ttl_ms, scope) = self.0.server.catalog_hints();
         Ok(ListResourcesResult {
             resources: self
                 .0
@@ -900,7 +935,9 @@ impl ServerHandler for Handler {
                 .map(|entry| entry.resource.clone())
                 .collect(),
             ..Default::default()
-        })
+        }
+        .with_ttl_ms(ttl_ms)
+        .with_cache_scope(scope))
     }
 
     async fn list_resource_templates(
@@ -908,6 +945,7 @@ impl ServerHandler for Handler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
+        let (ttl_ms, scope) = self.0.server.catalog_hints();
         Ok(ListResourceTemplatesResult {
             resource_templates: self
                 .0
@@ -917,7 +955,9 @@ impl ServerHandler for Handler {
                 .map(|entry| entry.template.clone())
                 .collect(),
             ..Default::default()
-        })
+        }
+        .with_ttl_ms(ttl_ms)
+        .with_cache_scope(scope))
     }
 
     async fn read_resource(
@@ -933,9 +973,12 @@ impl ServerHandler for Handler {
             .iter()
             .find(|entry| entry.resource.uri == request.uri)
         {
-            return Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-                vec![entry.contents.clone()],
-            )));
+            let (ttl_ms, scope) = self.0.server.catalog_hints();
+            return Ok(ReadResourceResponse::Complete(
+                ReadResourceResult::new(vec![entry.contents.clone()])
+                    .with_ttl_ms(ttl_ms)
+                    .with_cache_scope(scope),
+            ));
         }
         for (template, pieces) in self
             .0
@@ -957,9 +1000,13 @@ impl ServerHandler for Handler {
                 text,
                 meta: None,
             };
-            return Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-                vec![contents],
-            )));
+            // A callback decides this text, and it may differ per caller or
+            // change at any time, so it is never cached: ttl 0, private.
+            return Ok(ReadResourceResponse::Complete(
+                ReadResourceResult::new(vec![contents])
+                    .with_ttl_ms(0)
+                    .with_cache_scope(CacheScope::Private),
+            ));
         }
         Err(McpError::resource_not_found(
             format!("no resource at `{}`", request.uri),
@@ -972,6 +1019,7 @@ impl ServerHandler for Handler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
+        let (ttl_ms, scope) = self.0.server.catalog_hints();
         Ok(ListPromptsResult {
             prompts: self
                 .0
@@ -981,7 +1029,9 @@ impl ServerHandler for Handler {
                 .map(|entry| entry.prompt.clone())
                 .collect(),
             ..Default::default()
-        })
+        }
+        .with_ttl_ms(ttl_ms)
+        .with_cache_scope(scope))
     }
 
     async fn get_prompt(
@@ -1121,6 +1171,7 @@ impl ServerHandler for Handler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        let (ttl_ms, scope) = self.0.server.catalog_hints();
         Ok(ListToolsResult {
             tools: self
                 .0
@@ -1130,7 +1181,9 @@ impl ServerHandler for Handler {
                 .map(|entry| entry.tool.clone())
                 .collect(),
             ..Default::default()
-        })
+        }
+        .with_ttl_ms(ttl_ms)
+        .with_cache_scope(scope))
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
