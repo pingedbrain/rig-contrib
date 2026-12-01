@@ -160,6 +160,52 @@ pass@2 = 1 - C(1, 2) / C(3, 2) = 1
 pass^2 = C(2, 2) / C(3, 2)     = 1/3
 ```
 
+### GitHub Actions
+
+This workflow runs an eval binary, shows its JUnit file as a test report, and appends
+its Markdown report to the job summary. The binary is yours. It must write the reports
+with `JunitFile::new("target/evals/junit.xml")` and `Markdown::file("target/evals/report.md")`,
+and exit with 1 when `Report::passed()` is false (the example in the top of this README does
+`std::process::exit(if report.passed() { 0 } else { 1 })`). That exit code fails the job.
+
+```yaml
+name: evals
+
+on: pull_request
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write # the test report
+    env:
+      RIG_MODEL: opencode-go/glm-5.3 # another provider needs its own key below
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Exits 1 when an evaluator misses its threshold, which fails this step.
+      - name: Run evals
+        run: cargo run -p my-evals
+      - name: Publish JUnit as a test report
+        if: always()
+        uses: dorny/test-reporter@v3
+        with:
+          name: evals
+          path: target/evals/junit.xml
+          reporter: java-junit
+      - name: Append the Markdown report to the job summary
+        if: always()
+        run: cat target/evals/report.md >> "$GITHUB_STEP_SUMMARY"
+```
+
+`if: always()` keeps the reports coming when the run fails, which is when they matter most.
+The `dorny/test-reporter` action is pinned to its `v3` tag. Pin it to a full commit SHA
+if your policy asks for that. It needs `checks: write`, which a pull request from a fork
+does not get; the job summary still works there.
+
 ## Compare two runs
 
 `Report::compare` takes a baseline report and returns a `Comparison` with the candidate's
