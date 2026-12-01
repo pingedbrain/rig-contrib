@@ -28,6 +28,8 @@ works with Rig 0.47.
   [crates.io](https://crates.io/crates/rig-web) · [docs](https://docs.rs/rig-web)
 - **[`rig-agentcore`](crates/rig-agentcore)**: Run a Rig agent on AWS Bedrock AgentCore Runtime: its HTTP contract, sessions, streaming and the traces AgentCore reads.  
   [crates.io](https://crates.io/crates/rig-agentcore) · [docs](https://docs.rs/rig-agentcore)
+- **[`rig-agentcore-tools`](crates/rig-agentcore-tools)**: Rig tools that run Python, JavaScript and TypeScript in AWS Bedrock AgentCore Code Interpreter, not on the host.  
+  [crates.io](https://crates.io/crates/rig-agentcore-tools) · [docs](https://docs.rs/rig-agentcore-tools)
 
 Each crate stands on its own; add only the ones you need:
 
