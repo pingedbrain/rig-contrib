@@ -121,9 +121,12 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
 - **Content:** `record_content(true)` records prompts and replies on the GenAI spans.
   AgentCore Evaluations needs them to judge a session. They are off by default, as in Rig.
   The setting applies to every invocation and always overrides `AgentBuilder::record_content_telemetry`
-  on the agent. The agent's setting is ignored when it is served through `AgentCoreApp`, so to
-  record content, call `.record_content(true)` on the app. This is planned to change in 0.48
-  (PR #42), so that an app setting left unset keeps the agent's.
+  on the agent. Unset, the agent's setting is ignored when it is served through `AgentCoreApp`.
+  Call `.record_content_from_agent()` on the app to let an unset app follow the agent's setting.
+  In 0.48 that becomes the default; `record_content(false)` then keeps today's behaviour (see
+  [#98](https://github.com/pingedbrain/rig-contrib/issues/98)). The invocation span
+  (`gen_ai.task.input`, `gen_ai.task.output`, `agentcore.invocation.*`) has no agent setting to
+  follow, so it carries content only with `record_content(true)`.
 
 ## WebSocket (/ws)
 

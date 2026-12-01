@@ -22,7 +22,9 @@
 //! - prompts and replies go on the spans only with
 //!   [`AgentCoreApp::record_content`] (off by default, as in Rig). AgentCore
 //!   Evaluations needs them to judge a session. The app's setting overrides
-//!   the agent's own `record_content_telemetry`, so set it on the app.
+//!   the agent's own `record_content_telemetry`; with
+//!   [`AgentCoreApp::record_content_from_agent`] the agent's setting applies
+//!   instead when the app's is unset.
 //!
 //! ```no_run
 //! async fn run(agent: rig_agent::Agent) -> Result<(), rig_agentcore::ServeError> {
@@ -133,11 +135,33 @@ struct Inner {
     history: Arc<dyn HistoryStore>,
     window: Arc<dyn Recent>,
     summarizing: Option<Summarizing>,
-    record_content: bool,
+    record_content: Option<bool>,
+    follow_agent_content: bool,
     slots: Option<Arc<Semaphore>>,
     max_run: Option<Duration>,
     max_request_bytes: usize,
     busy: Arc<Busy>,
+}
+
+impl Inner {
+    /// The value passed to each agent run. `None` leaves the agent's own
+    /// setting in place, which only happens with
+    /// [`AgentCoreApp::record_content_from_agent`] and no `record_content`.
+    /// Otherwise an unset app passes `false`, as in 0.47.x.
+    fn runner_content(&self) -> Option<bool> {
+        match self.record_content {
+            Some(record) => Some(record),
+            None if self.follow_agent_content => None,
+            None => Some(false),
+        }
+    }
+
+    /// Whether the invocation span carries prompts and answers. With no
+    /// [`AgentCoreApp::record_content`] there is no agent setting to follow
+    /// here, so it does not.
+    fn records_invocation_content(&self) -> bool {
+        self.record_content == Some(true)
+    }
 }
 
 impl AgentCoreApp {
@@ -149,7 +173,8 @@ impl AgentCoreApp {
                 history: Arc::new(InMemory::new(DEFAULT_MAX_SESSIONS)),
                 window: Arc::new(TokenBudget::new(DEFAULT_HISTORY_TOKENS)),
                 summarizing: None,
-                record_content: false,
+                record_content: None,
+                follow_agent_content: false,
                 slots: None,
                 max_run: None,
                 max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
@@ -268,20 +293,32 @@ impl AgentCoreApp {
     }
 
     /// Record prompts and replies on the GenAI spans. AgentCore Evaluations
-    /// needs them to judge a session; they are off by default, as in Rig,
-    /// because they put conversation content into your telemetry.
+    /// needs them to judge a session; they put conversation content into your
+    /// telemetry.
     ///
-    /// This setting always overrides the agent's own
-    /// `AgentBuilder::record_content_telemetry`. The app passes its value to
-    /// every invocation, so the agent's setting is ignored when the agent is
-    /// served through `AgentCoreApp`. To record content, call
-    /// `.record_content(true)` on the app. The default here is `false`, so an
-    /// agent built with `record_content_telemetry(true)` still records nothing
-    /// unless the app sets it too. This is planned to change in 0.48 (PR #42),
-    /// so that an app setting left unset keeps the agent's.
+    /// Set, this overrides the agent's own
+    /// [`record_content_telemetry`](rig_agent::AgentBuilder::record_content_telemetry)
+    /// for every invocation, in both directions. Unset, the app passes `false`
+    /// to the agent unless [`record_content_from_agent`](Self::record_content_from_agent)
+    /// is called. The invocation span (`gen_ai.task.input`, `gen_ai.task.output`
+    /// and the `agentcore.invocation.*` fields) has no agent setting to follow,
+    /// so it carries content only when this is set to `true`.
     #[must_use]
     pub fn record_content(self, record: bool) -> Self {
-        self.rebuild(|inner| inner.record_content = record)
+        self.rebuild(|inner| inner.record_content = Some(record))
+    }
+
+    /// Let the agent's own
+    /// [`record_content_telemetry`](rig_agent::AgentBuilder::record_content_telemetry)
+    /// apply when [`record_content`](Self::record_content) is not set. Without
+    /// this call an unset app passes `false`, so the agent's setting is ignored.
+    ///
+    /// This is opt-in in 0.47.x. In 0.48 the agent's setting becomes the
+    /// default when the app is unset (see issue #98). `record_content(false)`
+    /// keeps the 0.47.x behaviour then. `record_content` always wins when set.
+    #[must_use]
+    pub fn record_content_from_agent(self) -> Self {
+        self.rebuild(|inner| inner.follow_agent_content = true)
     }
 
     /// Run at most `max` invocations at once (at least one). An invocation
@@ -511,7 +548,7 @@ fn start_run(
         agentcore.invocation.user_prompt = tracing::field::Empty,
         agentcore.invocation.agent_response = tracing::field::Empty,
     );
-    if app.inner.record_content {
+    if app.inner.records_invocation_content() {
         span.record("gen_ai.task.input", prompt.as_str());
         span.record("agentcore.invocation.user_prompt", prompt.as_str());
     }
@@ -538,7 +575,7 @@ async fn history_of(inner: &Inner, session: &str) -> Result<Vec<Message>, Histor
             summarizing,
             session,
             &messages,
-            inner.record_content,
+            inner.records_invocation_content(),
         )
         .await
     {
@@ -574,7 +611,7 @@ async fn whole(
     let history = match within(deadline, history_of(inner, &session)).await {
         Ok(Ok(history)) => history,
         Ok(Err(failure)) => {
-            tracing::warn!(error = %logged(inner.record_content, "store_error", &failure), "could not load the conversation");
+            tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not load the conversation");
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the conversation could not be loaded",
@@ -585,16 +622,12 @@ async fn whole(
             return timed_out(inner.max_run);
         }
     };
-    let run = within(
-        deadline,
-        inner
-            .agent
-            .prompt(prompt)
-            .history(history)
-            .record_content_telemetry(inner.record_content)
-            .run(),
-    )
-    .await;
+    let request = inner.agent.prompt(prompt).history(history);
+    let request = match inner.runner_content() {
+        Some(record) => request.record_content_telemetry(record),
+        None => request,
+    };
+    let run = within(deadline, request.run()).await;
     match run {
         // A stopped run is dropped before `save`, so its turn is not kept.
         Err(_) => {
@@ -604,11 +637,11 @@ async fn whole(
         Ok(Ok(response)) => {
             save(inner, &session, response.messages.clone()).await;
             let answer = response.output();
-            record_answer(inner.record_content, &answer);
+            record_answer(inner.records_invocation_content(), &answer);
             Json(json!({"response": answer, "status": "success"})).into_response()
         }
         Ok(Err(failure)) => {
-            tracing::warn!(error = %logged(inner.record_content, "run_failed", &failure), "agent run failed");
+            tracing::warn!(error = %logged(inner.records_invocation_content(), "run_failed", &failure), "agent run failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, "the agent run failed")
         }
     }
@@ -659,7 +692,7 @@ async fn save(inner: &Inner, session: &str, messages: Vec<Message>) {
         None => inner.window.as_ref(),
     };
     if let Err(failure) = inner.history.append(session, messages, window).await {
-        tracing::warn!(error = %logged(inner.record_content, "store_error", &failure), "could not save the conversation");
+        tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not save the conversation");
     }
 }
 
@@ -700,7 +733,7 @@ fn events(
             let history = match within(deadline, history_of(inner, &session)).await {
                 Ok(Ok(history)) => history,
                 Ok(Err(failure)) => {
-                    tracing::warn!(error = %logged(inner.record_content, "store_error", &failure), "could not load the conversation");
+                    tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not load the conversation");
                     let _ = sender.send(json!({"error": "the conversation could not be loaded"}));
                     return;
                 }
@@ -710,12 +743,12 @@ fn events(
                     return;
                 }
             };
-            let mut run = inner
-                .agent
-                .prompt(prompt)
-                .history(history)
-                .record_content_telemetry(inner.record_content)
-                .stream();
+            let request = inner.agent.prompt(prompt).history(history);
+            let request = match inner.runner_content() {
+                Some(record) => request.record_content_telemetry(record),
+                None => request,
+            };
+            let mut run = request.stream();
             loop {
                 // Only the agent's run is cancelled when the client goes (and only
                 // on /ws). Saving a finished answer is not, so it is always kept.
@@ -745,13 +778,13 @@ fn events(
                     Ok(MultiTurnStreamItem::FinalResponse(response)) => {
                         save(inner, &session, response.messages.clone()).await;
                         let answer = response.output();
-                        record_answer(inner.record_content, &answer);
+                        record_answer(inner.records_invocation_content(), &answer);
                         let _ = sender.send(json!({"response": answer}));
                         return;
                     }
                     Ok(_) => {}
                     Err(failure) => {
-                        tracing::warn!(error = %logged(inner.record_content, "run_failed", &failure), "agent run failed");
+                        tracing::warn!(error = %logged(inner.records_invocation_content(), "run_failed", &failure), "agent run failed");
                         let _ = sender.send(json!({"error": "the agent run failed"}));
                         return;
                     }

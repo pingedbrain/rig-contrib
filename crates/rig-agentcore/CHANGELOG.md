@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Added: `AgentCoreApp::record_content_from_agent()`. When the app's `record_content` is unset, the agent's own `record_content_telemetry` applies to its spans. Off by default, so 0.47.x behaves as before. `record_content(true)` or `record_content(false)` still overrides. It becomes the default in 0.48; `record_content(false)` keeps the current behaviour then (see #98).
+
 ## 0.47.10 (2026-12-01)
 
 - No changes; released with the other crates.
