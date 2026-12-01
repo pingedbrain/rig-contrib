@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use aws_config::SdkConfig;
 use aws_sdk_bedrockagentcore::Client;
+use aws_sdk_bedrockagentcore::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_bedrockagentcore::types::{
     CodeInterpreterResult, CodeInterpreterStreamOutput, ProgrammingLanguage, ToolArguments,
     ToolName,
@@ -19,6 +20,10 @@ use crate::output::{ExecutionOutput, from_results};
 
 /// The system interpreter that AgentCore provides in every account and region.
 pub const DEFAULT_IDENTIFIER: &str = "aws.codeinterpreter.v1";
+
+/// The longest session timeout AWS accepts, in seconds (8 hours).
+pub const MAX_SESSION_TIMEOUT_SECONDS: u64 = 28_800;
+const MAX_SESSION_SECONDS: u64 = MAX_SESSION_TIMEOUT_SECONDS;
 
 /// The language of a `executeCode` run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -98,6 +103,19 @@ impl Drop for Session {
     }
 }
 
+impl std::fmt::Debug for CodeInterpreter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The session id is left out on purpose.
+        f.debug_struct("CodeInterpreter")
+            .field("identifier", &self.identifier)
+            .field("session_timeout", &self.session_timeout)
+            .field("max_output_chars", &self.max_output_chars)
+            .field("name", &self.name)
+            .field("record_content", &self.record_content)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CodeInterpreter {
     /// A code interpreter that uses the AWS configuration `config`.
     ///
@@ -130,6 +148,10 @@ impl CodeInterpreter {
     }
 
     /// Sets how long AWS keeps a session without use. Defaults to 900 seconds.
+    ///
+    /// AWS takes whole seconds from 1 to 28,800 (8 hours). A value with a
+    /// fraction is rounded up. A value outside that range is rejected with
+    /// [`Error::Timeout`] when the session starts, before any AWS call.
     #[must_use]
     pub fn session_timeout(mut self, timeout: Duration) -> Self {
         self.session_timeout = timeout;
@@ -215,19 +237,31 @@ impl CodeInterpreter {
     }
 
     /// Stops the session. Does nothing when no session is running.
+    ///
+    /// If AWS refuses the stop, the session is kept, so a later `close` or the
+    /// drop of the last clone can try again. A session AWS reports as already
+    /// gone counts as stopped.
     pub async fn close(&self) -> Result<(), Error> {
-        let Some(active) = self.session.active.lock().await.take() else {
+        let mut slot = self.session.active.lock().await;
+        let Some(active) = slot.take() else {
             return Ok(());
         };
-        self.session
+        let stopped = self
+            .session
             .client
             .stop_code_interpreter_session()
-            .code_interpreter_identifier(active.identifier)
-            .session_id(active.session_id)
+            .code_interpreter_identifier(&active.identifier)
+            .session_id(&active.session_id)
             .send()
-            .await
-            .map_err(|error| Error::Stop(boxed(error)))?;
-        Ok(())
+            .await;
+        match stopped {
+            Ok(_) => Ok(()),
+            Err(error) if is_session_gone(&error) => Ok(()),
+            Err(error) => {
+                *slot = Some(active);
+                Err(Error::Stop(boxed(error)))
+            }
+        }
     }
 
     async fn run(
@@ -265,8 +299,7 @@ impl CodeInterpreter {
     }
 
     async fn start(&self) -> Result<Active, Error> {
-        let timeout = i32::try_from(self.session_timeout.as_secs())
-            .map_err(|_| Error::Timeout(self.session_timeout.as_secs()))?;
+        let timeout = session_seconds(self.session_timeout)?;
         let mut request = self
             .session
             .client
@@ -304,10 +337,7 @@ impl CodeInterpreter {
             .send()
             .await
             .map_err(|error| {
-                if error
-                    .as_service_error()
-                    .is_some_and(|e| e.is_resource_not_found_exception())
-                {
+                if is_session_gone(&error) {
                     Error::SessionEnded
                 } else {
                     Error::Invoke(boxed(error))
@@ -316,10 +346,7 @@ impl CodeInterpreter {
         let mut results = Vec::new();
         loop {
             let event = answer.stream.recv().await.map_err(|error| {
-                if error
-                    .as_service_error()
-                    .is_some_and(|e| e.is_resource_not_found_exception())
-                {
+                if is_session_gone(&error) {
                     Error::SessionEnded
                 } else {
                     Error::Stream(boxed(error))
@@ -328,7 +355,10 @@ impl CodeInterpreter {
             match event {
                 None => break,
                 Some(CodeInterpreterStreamOutput::Result(result)) => results.push(result),
-                Some(_) => {}
+                Some(other) => tracing::debug!(
+                    unknown = other.is_unknown(),
+                    "skipped a code interpreter stream event this crate does not map"
+                ),
             }
         }
         if results.is_empty() {
@@ -338,9 +368,183 @@ impl CodeInterpreter {
     }
 }
 
+/// The session timeout in whole seconds, as AWS takes it. Fractions round up.
+fn session_seconds(timeout: Duration) -> Result<i32, Error> {
+    let seconds = timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+    if !(1..=MAX_SESSION_SECONDS).contains(&seconds) {
+        return Err(Error::Timeout(seconds));
+    }
+    i32::try_from(seconds).map_err(|_| Error::Timeout(seconds))
+}
+
+/// Whether AWS says the session is gone. Two answers mean that: a missing
+/// resource, and a validation error saying the session "is not active", which
+/// is what AWS returns for a session that timed out (seen on 2026-12-01 in us-east-1).
+fn is_session_gone<E, R>(error: &SdkError<E, R>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    let Some(service) = error.as_service_error() else {
+        return false;
+    };
+    match service.code() {
+        Some("ResourceNotFoundException") => true,
+        Some("ValidationException") => service
+            .message()
+            .is_some_and(|message| message.contains("is not active")),
+        _ => false,
+    }
+}
+
 fn boxed<E>(error: E) -> BoxError
 where
     E: std::error::Error + Send + Sync + 'static,
 {
     Box::new(error)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::time::Duration;
+
+    use aws_config::retry::RetryConfig;
+    use aws_config::{BehaviorVersion, Region, SdkConfig};
+    use aws_credential_types::Credentials;
+    use aws_credential_types::provider::SharedCredentialsProvider;
+    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_types::body::SdkBody;
+
+    use super::{Active, CodeInterpreter, Error, Language, session_seconds};
+
+    /// A config whose HTTP calls are answered by `replies`, in order, with no retries.
+    fn replaying(replies: Vec<(u16, Option<&str>, &str)>) -> CodeInterpreter {
+        let events = replies
+            .into_iter()
+            .map(|(status, error_type, body)| {
+                let mut response = http::Response::builder().status(status);
+                if let Some(error_type) = error_type {
+                    response = response.header("x-amzn-errortype", error_type);
+                }
+                let response = response.body(SdkBody::from(body)).expect("response");
+                let request = http::Request::builder()
+                    .uri("https://bedrock-agentcore.us-east-1.amazonaws.com/")
+                    .body(SdkBody::empty())
+                    .expect("request");
+                ReplayEvent::new(request, response)
+            })
+            .collect();
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "test", "test", None, None, "test",
+            )))
+            .http_client(StaticReplayClient::new(events))
+            .retry_config(RetryConfig::disabled())
+            .build();
+        CodeInterpreter::new(&config)
+    }
+
+    async fn set_session(interpreter: &CodeInterpreter, session_id: &str) {
+        *interpreter.session.active.lock().await = Some(Active {
+            identifier: super::DEFAULT_IDENTIFIER.into(),
+            session_id: session_id.into(),
+        });
+    }
+
+    #[test]
+    fn timeouts_round_up_and_stay_in_range() {
+        assert_eq!(session_seconds(Duration::from_secs(900)).unwrap(), 900);
+        assert_eq!(session_seconds(Duration::from_millis(1)).unwrap(), 1);
+        assert_eq!(session_seconds(Duration::from_millis(1200)).unwrap(), 2);
+        assert_eq!(
+            session_seconds(Duration::from_secs(28_800)).unwrap(),
+            28_800
+        );
+        assert!(matches!(
+            session_seconds(Duration::ZERO),
+            Err(Error::Timeout(0))
+        ));
+        assert!(matches!(
+            session_seconds(Duration::from_secs(28_801)),
+            Err(Error::Timeout(28_801))
+        ));
+    }
+
+    #[tokio::test]
+    async fn close_without_a_session_makes_no_call() {
+        // No replies: any call would fail the test.
+        let interpreter = replaying(vec![]);
+        interpreter.close().await.expect("first close");
+        interpreter.close().await.expect("second close");
+        assert!(interpreter.session_id().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_stop_keeps_the_session_for_a_retry() {
+        let interpreter = replaying(vec![(500, None, "{}")]);
+        set_session(&interpreter, "sess-1").await;
+        assert!(interpreter.close().await.is_err());
+        assert_eq!(interpreter.session_id().await.as_deref(), Some("sess-1"));
+    }
+
+    #[tokio::test]
+    async fn a_session_aws_reports_gone_counts_as_stopped() {
+        let interpreter = replaying(vec![(
+            400,
+            Some("ResourceNotFoundException"),
+            r#"{"message":"gone"}"#,
+        )]);
+        set_session(&interpreter, "sess-2").await;
+        interpreter.close().await.expect("not found is stopped");
+        assert!(interpreter.session_id().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_clears_the_slot_so_the_next_call_starts_one() {
+        // The invoke fails as not found; the slot must then be empty.
+        let interpreter = replaying(vec![(
+            400,
+            Some("ResourceNotFoundException"),
+            r#"{"message":"gone"}"#,
+        )]);
+        set_session(&interpreter, "sess-3").await;
+        let error = interpreter
+            .execute(Language::Python, "print(1)")
+            .await
+            .expect_err("the session ended");
+        assert!(matches!(error, Error::SessionEnded), "got {error:?}");
+        assert!(interpreter.session_id().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_reported_not_active_clears_the_slot() {
+        let interpreter = replaying(vec![(
+            400,
+            Some("ValidationException"),
+            r#"{"message":"Code interpreter session abc is not active","reason":null}"#,
+        )]);
+        set_session(&interpreter, "sess-4").await;
+        let error = interpreter
+            .execute(Language::Python, "print(1)")
+            .await
+            .expect_err("the session is not active");
+        assert!(matches!(error, Error::SessionEnded), "got {error:?}");
+        assert!(interpreter.session_id().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn debug_omits_the_session_id() {
+        let interpreter = replaying(vec![]);
+        set_session(&interpreter, "sess-debug-42").await;
+        let text = format!("{interpreter:?}");
+        assert!(text.contains("CodeInterpreter"));
+        assert!(
+            !text.contains("sess-debug-42"),
+            "debug shows the id: {text}"
+        );
+    }
 }

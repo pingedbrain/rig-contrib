@@ -1,6 +1,6 @@
 //! Rig tools over a [`CodeInterpreter`]: `execute_code` and `execute_command`.
 
-use rig_core::tool::{Tool, ToolContext, args_schema};
+use rig_core::tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError, args_schema};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -8,6 +8,20 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::interpreter::{CodeInterpreter, Language};
 use crate::output::ExecutionOutput;
+
+/// What the model sees when a call fails. Rig replaces the text of an
+/// ordinary error with "the tool failed", so the message goes in the model
+/// feedback instead. AWS details never reach it.
+fn feedback(error: Error) -> ToolExecutionError {
+    let message = match error {
+        Error::SessionEnded => {
+            "The sandbox session ended and its state is gone; call the tool again to start a new session."
+                .to_owned()
+        }
+        other => other.to_string(),
+    };
+    ToolExecutionError::new(ToolErrorKind::Other, message.clone()).with_model_feedback(message)
+}
 
 /// Arguments of [`ExecuteCode`].
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -48,6 +62,10 @@ impl Tool for ExecuteCode {
 
     fn parameters(&self) -> Value {
         args_schema::<ExecuteCodeArgs>()
+    }
+
+    fn map_error(&self, error: Self::Error) -> ToolExecutionError {
+        feedback(error)
     }
 
     async fn call(
@@ -95,11 +113,31 @@ impl Tool for ExecuteCommand {
         args_schema::<ExecuteCommandArgs>()
     }
 
+    fn map_error(&self, error: Self::Error) -> ToolExecutionError {
+        feedback(error)
+    }
+
     async fn call(
         &self,
         _: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         self.interpreter.execute_command(&args.command).await
+    }
+}
+
+impl std::fmt::Debug for ExecuteCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecuteCode")
+            .field("interpreter", &self.interpreter)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ExecuteCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecuteCommand")
+            .field("interpreter", &self.interpreter)
+            .finish()
     }
 }

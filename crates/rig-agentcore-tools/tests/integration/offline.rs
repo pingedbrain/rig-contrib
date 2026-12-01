@@ -32,9 +32,8 @@ fn execute_command_schema_takes_a_command() {
 }
 
 #[tokio::test]
-async fn a_timeout_too_long_for_aws_fails_before_any_call() {
-    let interpreter =
-        CodeInterpreter::new(&config()).session_timeout(Duration::from_secs(u64::from(u32::MAX)));
+async fn a_timeout_above_aws_limit_fails_before_any_call() {
+    let interpreter = CodeInterpreter::new(&config()).session_timeout(Duration::from_secs(28_801));
     let error = interpreter
         .execute(Language::Python, "print(1)")
         .await
@@ -43,4 +42,14 @@ async fn a_timeout_too_long_for_aws_fails_before_any_call() {
     assert!(interpreter.session_id().await.is_none());
     // Closing with no session is a no-op, with no AWS call.
     interpreter.close().await.expect("close without a session");
+}
+
+#[tokio::test]
+async fn a_zero_timeout_fails_before_any_call() {
+    let interpreter = CodeInterpreter::new(&config()).session_timeout(Duration::ZERO);
+    let error = interpreter
+        .execute_command("ls")
+        .await
+        .expect_err("zero is below AWS's minimum");
+    assert!(matches!(error, Error::Timeout(0)), "got {error:?}");
 }

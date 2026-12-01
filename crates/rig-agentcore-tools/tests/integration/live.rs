@@ -5,16 +5,25 @@ use std::time::Duration;
 
 use aws_config::BehaviorVersion;
 use aws_sdk_bedrockagentcore::types::CodeInterpreterSessionStatus;
-use rig_agentcore_tools::{CodeInterpreter, DEFAULT_IDENTIFIER, Language};
+use rig_agentcore_tools::{CodeInterpreter, DEFAULT_IDENTIFIER, Error, Language};
 
 fn enabled() -> bool {
     std::env::var("RIG_AGENTCORE_LIVE").is_ok_and(|value| value == "1")
 }
 
+/// Prints the skip line and says whether the live check should run.
+fn should_run() -> bool {
+    if enabled() {
+        return true;
+    }
+    println!("skipped: set RIG_AGENTCORE_LIVE=1 (and AWS credentials) to run the live AWS checks");
+    false
+}
+
 #[tokio::test]
 #[ignore = "live AWS: set RIG_AGENTCORE_LIVE=1 and AWS credentials"]
 async fn one_session_runs_python_javascript_and_keeps_state() {
-    if !enabled() {
+    if !should_run() {
         return;
     }
     let interpreter = CodeInterpreter::from_env()
@@ -77,4 +86,86 @@ async fn one_session_runs_python_javascript_and_keeps_state() {
         .status()
         .cloned();
     assert_ne!(status, Some(CodeInterpreterSessionStatus::Ready));
+}
+
+/// One 60-second session: outbound network access from inside the sandbox, then
+/// what AWS returns for a call after the session has timed out. Prints both.
+#[tokio::test]
+#[ignore = "live AWS: set RIG_AGENTCORE_LIVE=1 and AWS credentials"]
+async fn network_access_and_expiry_of_a_short_session() {
+    if !should_run() {
+        return;
+    }
+    let interpreter = CodeInterpreter::from_env()
+        .await
+        .session_timeout(Duration::from_secs(60));
+
+    let network = interpreter
+        .execute(
+            Language::Python,
+            r#"
+import socket
+import urllib.request
+try:
+    print("http", urllib.request.urlopen("https://example.com", timeout=5).status)
+except Exception as error:
+    print("http error", type(error).__name__, error)
+try:
+    print("dns", socket.gethostbyname("example.com"))
+except Exception as error:
+    print("dns error", type(error).__name__, error)
+"#,
+        )
+        .await
+        .expect("network run");
+    println!("network stdout:\n{}", network.stdout);
+    println!("network stderr:\n{}", network.stderr);
+
+    let session = interpreter
+        .session_id()
+        .await
+        .expect("a session is running");
+    tokio::time::sleep(Duration::from_secs(75)).await;
+    let expired = interpreter.execute(Language::Python, "print(1)").await;
+    match &expired {
+        Ok(output) => println!("after expiry: returned output {:?}", output.stdout),
+        Err(error) => println!("after expiry: {error} | debug: {error:?}"),
+    }
+    println!(
+        "slot after expiry: {:?}",
+        interpreter.session_id().await.is_some()
+    );
+
+    // Stop it directly, whatever the call returned, and read the final status.
+    let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+    let client = aws_sdk_bedrockagentcore::Client::new(&config);
+    let stop = client
+        .stop_code_interpreter_session()
+        .code_interpreter_identifier(DEFAULT_IDENTIFIER)
+        .session_id(&session)
+        .send()
+        .await;
+    println!(
+        "direct stop: {}",
+        if stop.is_ok() {
+            "ok"
+        } else {
+            "error (session already gone)"
+        }
+    );
+    let _ = interpreter.close().await;
+    let status = client
+        .get_code_interpreter_session()
+        .code_interpreter_identifier(DEFAULT_IDENTIFIER)
+        .session_id(&session)
+        .send()
+        .await
+        .ok()
+        .and_then(|out| out.status().cloned());
+    println!("final status: {status:?}");
+    assert_ne!(status, Some(CodeInterpreterSessionStatus::Ready));
+    assert!(
+        matches!(expired, Err(Error::SessionEnded)),
+        "expected SessionEnded after the timeout, got {expired:?}"
+    );
 }

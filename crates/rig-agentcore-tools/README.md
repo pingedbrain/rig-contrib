@@ -37,11 +37,16 @@ Both return the same JSON: `stdout`, `stderr`, `exit_code` (when AWS reports one
   reuse it, so variables and files persist. `close().await` stops it. Dropping the last
   clone stops it in the background when a Tokio runtime is running. This is best effort:
   AWS also ends the session after its timeout (900 seconds by default).
-- **Session ended:** if AWS ended the session, the call fails with
-  `the code interpreter session has ended`. The next call starts a new session, and its
-  state is gone.
+- **Session ended:** when AWS has ended the session (for example after its timeout),
+  the model sees: "The sandbox session ended and its state is gone; call the tool again
+  to start a new session." The next call starts a new session, and the old state is gone.
+  AWS reports this as a `ValidationException` saying the session "is not active", not as
+  a missing resource; both are handled the same way.
 - **Output limit:** stdout and stderr are each cut to `max_output_chars` (20,000 by
   default). A cut output ends with a marker line and sets `truncated`.
+- **Session timeout:** AWS takes whole seconds from 1 to 28,800 (8 hours). A fraction
+  rounds up. Any other value is rejected before the session starts, with a message
+  saying the range. The default is 900 seconds.
 - **Builder:** `identifier`, `session_timeout`, `max_output_chars`, `name`, and
   `record_content` (off by default; puts code and output on the tracing spans).
   `CodeInterpreter::new(&SdkConfig)` takes an AWS configuration you load yourself.
@@ -64,13 +69,19 @@ session with `GetCodeInterpreterSession`.
         "bedrock-agentcore:StopCodeInterpreterSession",
         "bedrock-agentcore:GetCodeInterpreterSession"
       ],
-      "Resource": "*"
+      "Resource": [
+        "arn:aws:bedrock-agentcore:<region>:aws:code-interpreter/aws.codeinterpreter.v1",
+        "arn:aws:bedrock-agentcore:<region>:<account-id>:code-interpreter-custom/<id>"
+      ]
     }
   ]
 }
 ```
 
-Narrow `Resource` to the interpreter's ARN once you have confirmed it for your account.
+The first ARN is the system interpreter. Its account field is `aws`. The second is for a
+custom interpreter you create; this crate never creates one. The resource types follow
+the AWS service authorization reference for Amazon Bedrock AgentCore. Remove the second
+line if you only use the system interpreter.
 
 ## Cost and limits
 
@@ -85,9 +96,12 @@ sessions.
   process. The tools never run code locally.
 - Code, commands, and their output are sent to AWS and back. Do not send data that your
   policy forbids AWS to see.
-- Network access depends on the interpreter's network mode. This crate does not set it.
-  The system interpreter's mode is set by AWS. Check the AWS documentation for
-  `aws.codeinterpreter.v1` before you rely on either network access or its absence.
+- **Network:** AWS does not report a network mode for the system interpreter, and this
+  crate cannot set one. Observed on 2026-12-01 in us-east-1: from inside
+  `aws.codeinterpreter.v1`, an HTTPS request to `https://example.com` and a DNS lookup of
+  `example.com` both failed with "Name or service not known". That is one observation,
+  not a documented guarantee. Do not rely on it for code that must never reach the
+  network; check it again when you depend on it.
 - Errors sent to the model contain only a short description. The AWS error, with any
   request ids, is kept as the error's source for the host.
 - Tracing spans hold the code length, never the code, unless `record_content(true)`.

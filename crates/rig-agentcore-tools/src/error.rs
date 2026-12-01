@@ -29,8 +29,8 @@ pub enum Error {
     /// The session could not be stopped.
     #[error("could not stop the code interpreter session")]
     Stop(#[source] BoxError),
-    /// The session timeout does not fit AWS's limit, which is in whole seconds
-    /// as a 32-bit integer.
-    #[error("the session timeout is too long: {0} seconds")]
+    /// The session timeout is outside AWS's range of 1 to 28,800 whole seconds.
+    /// Holds the rounded-up number of seconds that was rejected.
+    #[error("the session timeout must be from 1 to 28800 seconds, got {0}")]
     Timeout(u64),
 }
