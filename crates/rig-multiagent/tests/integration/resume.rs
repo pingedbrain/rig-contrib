@@ -9,8 +9,8 @@ use rig_agent::{Agent, AgentBuilder};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
 use rig_memory::{AsyncStore, DirStore, MemoryStore};
 use rig_multiagent::{
-    Graph, GraphEvent, GraphFailure, GraphState, HANDOFF_TOOL, Node, NodeError, Swarm, SwarmEvent,
-    SwarmFailure, human, node_fn,
+    CheckpointError, Graph, GraphEvent, GraphFailure, GraphState, HANDOFF_TOOL, Node, NodeError,
+    Swarm, SwarmEvent, SwarmFailure, human, node_fn,
 };
 use serde_json::json;
 
@@ -188,6 +188,37 @@ async fn a_bad_run_id_is_refused() {
     assert!(
         matches!(error.reason, SwarmFailure::Checkpoint { .. }),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_corrupt_checkpoint_is_refused_and_never_restarts_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    // Where the swarm keeps run `job-3`: a garbage file, not checkpoint JSON.
+    // DirStore keeps named files under `files/`.
+    let path = dir.path().join("files/rig-multiagent/swarm/job-3.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{ not json").unwrap();
+
+    let (solo, model) = agent("solo", vec![MockTurn::text("fresh start")]);
+    let swarm = Swarm::builder()
+        .agent(solo)
+        .checkpoints(DirStore::open(dir.path()).unwrap())
+        .build()
+        .unwrap();
+
+    let error = swarm.run_as("job-3", "Do it").await.unwrap_err();
+    match &error.reason {
+        SwarmFailure::Checkpoint {
+            error: CheckpointError::Unreadable { name, .. },
+        } => assert!(name.ends_with("job-3.json"), "{name}"),
+        other => panic!("expected Unreadable, got {other:?}"),
+    }
+    assert_eq!(model.request_count(), 0, "the run must not restart");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{ not json",
+        "the corrupt checkpoint is left in place"
     );
 }
 

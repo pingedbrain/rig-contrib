@@ -6,6 +6,7 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -16,10 +17,26 @@ use crate::server::{BuildError, Handler};
 /// Where the Streamable HTTP endpoint is mounted by [`McpServer::into_router`].
 pub const MCP_PATH: &str = "/mcp";
 
+/// The health route [`McpServer::ping_route`] serves.
+const PING_PATH: &str = "/ping";
+
 /// Why a server stopped serving.
 pub type ServeError = Box<dyn std::error::Error + Send + Sync>;
 
+/// The largest HTTP request body by default, in bytes: the limit the MCP SDK
+/// already applied (4 MiB). A larger POST gets 413 Payload Too Large.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
 impl McpServer {
+    /// Refuse HTTP request bodies over `bytes` with 413 Payload Too Large,
+    /// before they are parsed. Defaults to [`DEFAULT_MAX_REQUEST_BYTES`].
+    /// HTTP only: over stdio there is no request body to limit.
+    #[must_use]
+    pub fn max_request_bytes(mut self, bytes: usize) -> Self {
+        self.max_request_bytes = bytes;
+        self
+    }
+
     /// Require `Authorization: Bearer <token>` on the HTTP endpoint; calls
     /// without it get HTTP 401. (Over stdio the client launched the server
     /// itself, so there is nothing to check.)
@@ -79,20 +96,34 @@ impl McpServer {
             .bearer
             .as_ref()
             .map(|token| format!("Bearer {token}").into());
-        let mut config = StreamableHttpServerConfig::default();
+        let mut config = StreamableHttpServerConfig::default()
+            .with_max_request_body_bytes(self.max_request_bytes);
         if let Some(hosts) = self.allowed_hosts.clone() {
             config = config.with_allowed_hosts(hosts);
         }
+        let ping = self.ping;
         let handler = Handler::new(self)?;
         let service = StreamableHttpService::new(
             move || Ok(handler.clone()),
             Arc::new(LocalSessionManager::default()),
             config,
         );
-        Ok(axum::Router::new()
+        let router = axum::Router::new()
             .nest_service(MCP_PATH, service)
-            .layer(axum::middleware::from_fn_with_state(expected, guard)))
+            .layer(axum::middleware::from_fn_with_state(expected, guard));
+        // Added after the layer, so the bearer guard does not cover it.
+        Ok(if ping {
+            router.route(PING_PATH, get(ping_handler))
+        } else {
+            router
+        })
     }
+}
+
+/// Answers `GET /ping` for AgentCore Runtime's health probe. See
+/// [`McpServer::ping_route`].
+async fn ping_handler() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"status": "Healthy"}))
 }
 
 /// Answers 401 to a request without the expected `Authorization` header, or

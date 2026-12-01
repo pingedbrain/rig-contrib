@@ -22,7 +22,9 @@ use crate::{
 /// a `gen_ai.evaluation.result` event on the trial span, with the
 /// OpenTelemetry GenAI fields `gen_ai.evaluation.name`,
 /// `gen_ai.evaluation.score.value`, `gen_ai.evaluation.score.label` (the
-/// score's label, else `pass` or `fail`) and `gen_ai.evaluation.explanation`.
+/// score's label, else `pass` or `fail`). The explanation is the judge's
+/// text, which can quote the agent's answer or the prompt, so it is recorded
+/// only with [`record_content`](Self::record_content).
 pub struct Experiment {
     name: String,
     dataset: Dataset,
@@ -33,6 +35,7 @@ pub struct Experiment {
     thresholds: Vec<(String, f64)>,
     sinks: Vec<Box<dyn Sink>>,
     trial_timeout: Option<Duration>,
+    record_content: bool,
 }
 
 impl Experiment {
@@ -48,6 +51,7 @@ impl Experiment {
             thresholds: Vec::new(),
             sinks: Vec::new(),
             trial_timeout: None,
+            record_content: false,
         }
     }
 
@@ -102,6 +106,17 @@ impl Experiment {
         self
     }
 
+    /// Record each score's explanation on its `gen_ai.evaluation.result`
+    /// event as `gen_ai.evaluation.explanation`. Off by default: the
+    /// explanation is the judge's text, which can quote the agent's answer or
+    /// the prompt, and telemetry is shared with the backend. The report keeps
+    /// the explanation either way.
+    #[must_use]
+    pub fn record_content(mut self, record: bool) -> Self {
+        self.record_content = record;
+        self
+    }
+
     /// Give each target run and each evaluator call at most `limit`. One
     /// that takes longer fails and the other trials carry on: a target that
     /// times out makes a trial with the error `timed out after <n>s`, which
@@ -143,10 +158,10 @@ impl Experiment {
             .instrument(span.clone())
             .await;
         trials.sort_by_key(|(index, result)| (*index, result.trial.repetition));
-        let evaluators: Vec<String> = self
+        let evaluators: Vec<(String, Option<f64>)> = self
             .evaluators
             .iter()
-            .map(|e| e.name().to_owned())
+            .map(|e| (e.name().to_owned(), e.pass_cutoff()))
             .collect();
         let report = Report::new(
             self.name.clone(),
@@ -291,11 +306,16 @@ impl Experiment {
                         .label
                         .as_deref()
                         .unwrap_or(if score.passed { "pass" } else { "fail" });
+                let explanation = if self.record_content {
+                    score.explanation.as_deref()
+                } else {
+                    None
+                };
                 tracing::info!(
                     gen_ai.evaluation.name = %score.evaluator,
                     gen_ai.evaluation.score.value = score.value,
                     gen_ai.evaluation.score.label = %label,
-                    gen_ai.evaluation.explanation = score.explanation.as_deref(),
+                    gen_ai.evaluation.explanation = explanation,
                     "gen_ai.evaluation.result"
                 );
                 scores.push(score);

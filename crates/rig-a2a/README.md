@@ -23,7 +23,7 @@ const URL: &str = "http://127.0.0.1:3000";
 async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
     let app = A2aServer::new(agent, URL).into_router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
-    axum::serve(listener, app).await?;
+    rig_a2a::axum::serve(listener, app).await?;
     Ok(())
 }
 ```
@@ -83,7 +83,7 @@ a Strands `A2AServer` as a tool.
 
 - one JSON block: `reply`, `context_id`, `state`, `data` (structured parts) and
   `files` (name, media type, URL or size; small text files inlined);
-- then each image, as an image the model can look at (inline up to 5 MB, or by URL).
+- then each image, as an image the model can look at (inline up to 5 MiB, or by URL).
 
 Numbers in data parts can come back as floats over v1.0 (`42` as `42.0`): the
 protocol carries them as a protobuf `Struct`, whose numbers are doubles.
@@ -96,6 +96,18 @@ long task that keeps reporting is not cut short. A stream that stops before the 
 finishes (a refused call, a dropped connection) is an error, never an empty answer.
 Both ways agents stream are understood: artifact chunks (Rig, most SDKs) and
 `working` status messages followed by a final artifact (Strands).
+
+A second client can attach to a running task with `tasks/resubscribe`
+(`A2AClient::subscribe_to_task`). It gets the task's updates from then on, and the
+stream ends when the task does.
+
+Limits on what a remote agent may send, enforced by the client:
+
+- agent card: 1 MiB. A larger card is a `RemoteError::Card` at `connect`.
+- v0.3 `message/send` reply: 16 MiB. A larger reply is an error.
+- v0.3 stream: one event is at most 16 MiB before its blank line. A longer event ends
+  the stream with an error.
+- image in a tool result: 5 MiB (see Replies).
 
 ## Serving: what comes back
 
@@ -158,6 +170,12 @@ Every task spends model tokens, so an exposed agent is bounded by default:
 | `max_run_duration` | 10 min | the run is stopped, the task fails |
 | `max_request_bytes` | 2 MiB | HTTP 413 |
 | `bearer_token` | none | HTTP 401 on every call (cards stay public) |
+| `allowed_hosts` | none | HTTP 403 when the `Host` header is not listed, cards included |
+
+A server with no bearer token answers any `Host` header. A web page on another site can use DNS
+rebinding to reach a local server this way, so set `allowed_hosts` to the names clients use
+(`localhost`, your public host name). An entry without a port matches any port; `host:port`
+matches only that port. Unset, the `Host` header is not checked.
 
 Finished tasks are a different case: the default store keeps them all, so memory grows with
 every task. Set `terminal_task_limit` to purge the oldest finished tasks. A purged task
@@ -185,6 +203,67 @@ async fn bounded(agent: Agent, url: &str, token: &str) -> Result<(), Box<dyn std
     Ok(())
 }
 ```
+
+## Push notifications
+
+Off by default: the card says `pushNotifications: false`, and a config set is refused
+with `PushNotificationNotSupported`. Turn them on with `push_notifications(true)`, and
+set a `bearer_token` too: without one, push stays off and the server logs an error. A
+client then sets a webhook for a task, on the send or with `tasks/pushNotificationConfig/set`,
+and the server POSTs each task update to it.
+
+```rust
+use rig_a2a::A2aServer;
+use rig_agent::Agent;
+
+/// Serve an agent with push notifications, for webhooks on one allowlisted host.
+fn serve_with_push(agent: Agent, token: &str) -> A2aServer {
+    A2aServer::new(agent, "https://agent.example.com")
+        .bearer_token(token)
+        .push_notifications(true)
+        .push_allowed_hosts(["hooks.example.com"])
+        .terminal_task_limit(1_000)
+}
+```
+
+**Risks.** A webhook URL comes from the client, so it is a server-side request forgery
+(SSRF) risk, and the webhook receives task content. Read these before turning push on:
+
+- **Webhook URLs are client input.** With no allowlist, any host the address guard allows
+  can receive POSTs. Set `push_allowed_hosts` when clients are not trusted.
+- **Receivers must authenticate.** The server signs nothing (no JWT or JWKS). It sends the
+  client's `token` as `A2A-Notification-Token` and the client's `authentication`
+  credentials as `Authorization`. A receiver must check both itself.
+- **Updates carry full content.** Each POST has the whole task update, including the
+  agent's output and artifacts.
+- **Task ids are secrets.** Anyone who holds a task id can attach a webhook to it and get
+  its updates. That is why push needs the bearer token; the token is the only check on
+  who may attach one.
+- **Slow webhooks slow tasks.** Delivery runs in the task's event loop, one config at a
+  time, with a 5 second timeout per POST. A task with 10 stalled configs can take 50
+  seconds per update, and the client's stream waits for it.
+- **Configs outlive tasks.** A task holds up to 10 configs, and the server up to 10,000
+  counted since it started. A finished task keeps its configs until the total is reached;
+  then the configs of tasks purged by `terminal_task_limit` are dropped, so set it as above.
+
+Saving a config checks its URL: it must be `https` (`http` only with
+`allow_unguarded_push_urls()`), on the allowlist if one is set, and not a literal IP in
+100.64.0.0/10, 64:ff9b::/96, 2002::/16 or ::a.b.c.d/96. The config `id` is at most
+256 bytes and the `token` at most 4096 bytes; longer values are refused. An empty
+`id` is allowed, since the A2A spec makes it optional.
+
+When a webhook is called, the SDK refuses these, including names that resolve to them and
+redirects to them: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16,
+224.0.0.0/4, 0.0.0.0, ::1, ::, fc00::/7, fe80::/10, ff00::/8, their IPv4-mapped forms, and
+the hosts `localhost`, `metadata.google.internal` and `metadata.azure.com`. Names that
+resolve into the literal-check ranges above are not refused at delivery.
+
+`allow_unguarded_push_urls()` drops the `https` requirement, the save-time refusal of the
+literal ranges above, and the SDK's address guard, and lets the SDK use the proxies named
+in the environment. Use it for tests against a
+webhook on this machine only. `push_config_store` keeps configs in your own store, and
+the same checks and caps apply to it. The v0.3 card under `/v03` keeps
+`pushNotifications: false`.
 
 ## Tracing
 
@@ -221,15 +300,110 @@ default, as in Rig. Set it on the agent you serve with
 
 ## Not supported
 
-Push notifications (webhooks), the authenticated extended agent card, OAuth/OIDC
-schemes (bearer only; add your own Axum middleware for more), the gRPC binding, and
-files produced by tools (only the model's own images become file parts).
+OAuth/OIDC schemes (bearer only; add your own Axum middleware for more), the gRPC
+binding, and files produced by tools (only the model's own images become file parts).
+
+## Extended agent card
+
+An authenticated extended agent card is opt-in. Set it with `A2aServer::extended_card`
+and a `bearer_token`:
+
+```rust
+use rig_a2a::A2aServer;
+use rig_agent::Agent;
+
+/// Serve an agent whose extended card adds internal notes for callers with the token.
+fn serve_with_extended_card(agent: Agent, token: &str) -> A2aServer {
+    // Set the token first, so the copied card carries its security scheme.
+    let server = A2aServer::new(agent, "https://agent.example.com").bearer_token(token);
+    let mut extended = server.card().clone();
+    extended.description = "Internal notes included.".to_owned();
+    server.extended_card(extended)
+}
+```
+
+With the token, a client gets the card from `GetExtendedAgentCard` on the JSON-RPC
+binding or from `GET {url}/rest/extendedAgentCard`. Without it the call gets HTTP 401.
+The public card then says `capabilities.extendedAgentCard: true`. Without a bearer
+token the extended card stays off and an error is logged. It is never served to
+callers without the token. The v0.3 surface has no extended card. A `required`
+extension must be activated to read it, even with the token; otherwise the call is
+refused with `-32008` (see Agent extensions).
+
+## Agent extensions
+
+An A2A extension is declared with `A2aServer::extension`. It appears in the card's
+`capabilities.extensions`. A repeated URI is ignored; the first declaration,
+including its `required` flag, is kept. Unset, the card omits
+`extensions`:
+
+```rust
+use rig_a2a::{A2aServer, AgentExtension};
+use rig_agent::Agent;
+
+/// Serve an agent that declares one optional extension.
+fn serve_with_extension(agent: Agent, url: &str) -> A2aServer {
+    let extension = AgentExtension {
+        uri: "https://example.com/ext/citations/v1".to_owned(),
+        description: Some("Citations for each answer.".to_owned()),
+        required: Some(false),
+        params: None,
+    };
+    A2aServer::new(agent, url).extension(extension)
+}
+```
+
+A client activates an extension with the `A2A-Extensions` header, comma-separated or
+repeated. The server echoes the activated extensions it declares in the response's
+`A2A-Extensions` header. An extension marked `required: true` is enforced by the SDK:
+a request that does not activate it gets `ExtensionSupportRequiredError`. A call refused by
+the bearer guard (401) or the host check (403) carries no echo.
+
+A tool or hook in the agent run can read the declared extensions its request activated with
+`rig_a2a::activated_extensions()`. The list holds only URIs the server declares, sorted. It
+is empty when the request activated none, and outside a run. The list is per request and
+covers both the v1.0 and v0.3 surfaces, streaming or not. On v0.3 the contract header is
+`X-A2A-Extensions`. A plain `A2A-Extensions` header sent to the v0.3 surface is seen too.
+
+The list is visible only on the task that polls the run. A tool that moves its work to
+`tokio::spawn`, `spawn_blocking` or another thread sees an empty list, so it must read the
+list before spawning.
+
+The extended agent card is not exempt. `GetExtendedAgentCard` (JSON-RPC and
+`/rest/extendedAgentCard`) goes through the same SDK check, so a caller must activate every
+`required` extension to read it, even with the bearer token. The SDK applies the check to
+each method in its handler, and the card route cannot be told apart from the other methods
+without reading the JSON-RPC body. Declare `required` only if the extended card may wait
+for that activation.
+
+A Rig client activates extensions with `RemoteAgentBuilder::extension`, repeated for each
+URI. It sends the v1.0 `A2A-Extensions` header or the v0.3 `X-A2A-Extensions` header,
+whichever the agent's card declares:
+
+```rust
+use rig_a2a::RemoteAgent;
+
+async fn connect_to_strict_agent(url: &str) -> Result<RemoteAgent, rig_a2a::RemoteError> {
+    RemoteAgent::builder(url)
+        .extension("https://example.com/ext/required/v1")
+        .connect()
+        .await
+}
+```
+
+The v0.3 surface follows the v0.3 spec. Its card lists the declared extensions under
+`capabilities.extensions`. A v0.3 client activates an extension with the
+`X-A2A-Extensions` header, and the server echoes the activated extensions in that
+response header. A `required` extension admits v0.3 calls that send the header.
+A v0.3 call without it is refused, so declare `required` only for peers that send
+`X-A2A-Extensions`. The rig-a2a interop client (`interop/strands_client.py`) does not
+send it. Whether Strands Agents 1.x sends it is unknown; it was not checked.
 
 ## Examples
 
 | Example | What |
 |---|---|
-| `cargo run --example a2a_serve` | An OpenAI-backed agent served over A2A (`OPENAI_API_KEY`) |
+| `cargo run -p rig-a2a --example a2a_serve` | A Rig agent served over A2A. Model from `RIG_MODEL` (as `remote_tool`), or OpenAI (`OPENAI_API_KEY`) when unset |
 | `cargo run --example a2a_echo_server` | A keyless, deterministic agent answering `pong` (for tests) |
 | `cargo run --example call -- <url> <text>` | Call any A2A agent, v1.0 or v0.3, streaming the answer |
 | `cargo run --example remote_tool` | A local Rig agent that calls a remote A2A agent as a tool. Keyless by default (scripted models); `RIG_MODEL` or `OPENROUTER_MODEL` for a live run |

@@ -8,6 +8,16 @@ Rust SDK, [`rmcp`](https://crates.io/crates/rmcp).
 Rig ships an MCP *client* (`rig-rmcp`, Rig agents using MCP tools). This crate is the
 other direction: Rig agents *as* MCP tools.
 
+Dependencies for the first example:
+
+```toml
+[dependencies]
+rig-mcp-server = "0.47"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
 ```rust
 use rig_agent::Agent;
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
@@ -99,8 +109,108 @@ fn docs_server() -> McpServer {
   arguments the client passed, all strings keyed by name, and returns the messages. A
   call without a required argument gets an invalid-params error.
 
-Resource templates, resource subscriptions, list-changed notifications and completion
-for prompt arguments are not supported; their capabilities are not advertised.
+Resource subscriptions and list-changed notifications are not supported. Resource
+templates are opt-in, see below. Argument completion is opt-in, see below.
+
+## Resource templates
+
+`resource_template(uri_template, name, description, mime_type, read)` offers a
+template, listed by `resources/templates/list`. Any URI that matches it is read with
+`read`, which gets the variables the URI matched and returns the text. Variables are
+written `{name}`: each matches one path segment (no literal `/`), and its value is
+percent-decoded (`%2F` reads as `/` inside the value). Only simple variables are
+supported, not the RFC 6570 operators such as `{+path}`. A URI whose value is not
+valid UTF-8 after decoding is not found.
+
+```rust
+use rig_mcp_server::{McpServer, TemplateVars};
+
+let server = McpServer::new("notes").resource_template(
+    "memo://{id}",
+    "memo",
+    "A memo, by its id.",
+    "text/plain",
+    |vars: TemplateVars| async move {
+        let id = vars.get("id").unwrap_or_default();
+        Ok::<_, std::io::Error>(format!("memo {id}"))
+    },
+);
+```
+
+A static resource with the same URI wins over a template. When two templates match a
+URI, the one registered first is read. A malformed template, or
+two with the same text, is refused when the server is served (`BuildError`). An error
+from `read` reaches the client as a fixed internal error. With a completer, the
+template's text is a `ref/resource` target and the argument is one of its variables.
+`resource_template_presented` takes a `Presentation` as well.
+
+## Argument completion
+
+`completer(f)` answers `completion/complete` for prompt arguments and resources. `f`
+is async. It gets a `CompletionRequest` (the prompt or resource, the argument name, what
+the client has typed, and the arguments already resolved) and returns the candidates.
+
+```rust
+use rig_mcp_server::{CompletionRequest, CompletionTarget, McpServer};
+
+fn docs_server() -> McpServer {
+    McpServer::new("docs").completer(|request: CompletionRequest| async move {
+        let topics = ["rust", "ruby", "python"];
+        let found = match &request.target {
+            CompletionTarget::Prompt(name) if name == "explain" => topics
+                .iter()
+                .filter(|topic| topic.starts_with(request.value.as_str()))
+                .map(|topic| topic.to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok::<_, std::io::Error>(found)
+    })
+}
+```
+
+- A prompt name, argument name or resource URI the server does not offer is refused
+  with invalid params (`-32602`) before `f` runs.
+- Without a completer the `completions` capability is not advertised, and
+  `completion/complete` is refused as an unknown method.
+- The server sends at most 100 values. When it cuts the list, `hasMore` is `true`
+  and `total` is the full count.
+- An error from `f` reaches the client as an internal error with the message
+  `completion failed`. Its text is logged by kind only and not sent.
+
+## Titles and icons
+
+The server, and each tool, resource and prompt, can carry a human-readable **title** and
+**icons** (MCP 2025-11-25). They are opt-in: nothing is sent unless you set it.
+
+```rust
+use rig_mcp_server::{McpServer, Presentation};
+use rig_mcp_server::rmcp::model::Icon;
+
+fn docs_server() -> McpServer {
+    McpServer::new("docs")
+        .title("Docs")
+        .icon(Icon::new("https://example.com/docs.png"))
+        .resource_presented(
+            "docs://style",
+            "style",
+            "text/markdown",
+            "Use short sentences.",
+            Presentation::new()
+                .title("Style guide")
+                .icon(Icon::new("data:image/png;base64,iVBORw0KGgo=")),
+        )
+}
+```
+
+- `title(..)` and `icon(..)` on the server set them in `initialize`; call `icon` once per icon.
+- `tool_presented`, `dynamic_tool_presented`, `resource_presented` and `prompt_presented`
+  take a `Presentation` (a title and icons) after the arguments their plain form takes.
+  `tool`, `resource` and `prompt` are the same with nothing set.
+- An icon `src` must be an `http://` or `https://` URL or a `data:` URI. Serving fails
+  with `BuildError::InvalidIcon` otherwise.
+
+Binary resources do not take a title or icons yet.
 
 ## Transports
 
@@ -133,6 +243,7 @@ async fn over_transport(server: McpServer) -> Result<(), ServeError> {
 Over HTTP the endpoint answers only to `localhost`, `127.0.0.1` and `::1` by default,
 which keeps a local server safe from DNS rebinding; set `allowed_hosts` to the public
 host name when deploying. With `bearer_token`, calls without the token get HTTP 401.
+A request body over `max_request_bytes` (4 MiB by default) gets HTTP 413.
 
 ### In Claude Code
 
@@ -161,9 +272,30 @@ Every call to an agent spends model tokens, so a server bounds them:
 | `max_concurrent_calls` | 32 | an error result saying the server is busy, before any model call |
 | `max_run_duration` | 10 min | the run is stopped, an error result |
 | `bearer_token` (HTTP) | none | HTTP 401 |
+| `max_request_bytes` (HTTP) | 4 MiB | HTTP 413, before the body is parsed |
 
 Each agent call runs in an `mcp.agent_call` tracing span (with `mcp.session_id`); Rig's
 spans for the model calls and tools nest under it.
+
+## On AgentCore
+
+AWS Bedrock AgentCore Runtime runs an MCP server as an ARM64 container on `0.0.0.0:8000`,
+serving `/mcp`. It recommends a `GET /ping` health route, which AgentCore uses to decide
+whether the session is alive. Call `ping_route()` to serve it:
+
+```rust
+use rig_mcp_server::{BuildError, McpServer};
+
+fn app(server: McpServer, token: &str) -> Result<rig_mcp_server::axum::Router, BuildError> {
+    server.bearer_token(token).ping_route().into_router()
+}
+```
+
+`/ping` answers `{"status": "Healthy"}` with HTTP 200 and takes no bearer token. It is off by
+default, so a router that already has its own `/ping` does not clash with it. Set the public
+host name with `allowed_hosts` as usual; `/mcp` still checks `Host`. `/ping` answers any
+`Host` by design: it reveals only that the server is up. With `ping_route` on, merging a
+router that has its own `/ping` panics (a duplicate axum route).
 
 ## Tracing
 
@@ -202,6 +334,6 @@ mcp_echo_server`). CI runs both, plus MSRV and `cargo-deny`.
 
 ## Not supported
 
-MCP resource templates, resource subscriptions, list-changed notifications, prompt and
-resource completion, sampling and elicitation; the SEP-2663 tasks extension
+resource subscriptions, list-changed notifications, sampling and
+elicitation; the SEP-2663 tasks extension
 (long calls run to completion, reporting progress); OAuth (bearer only).

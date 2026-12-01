@@ -13,6 +13,7 @@
 
 #[cfg(feature = "agentcore")]
 mod agentcore;
+mod compare;
 mod dataset;
 mod evaluators;
 mod experiment;
@@ -21,6 +22,7 @@ mod multi_turn;
 #[cfg(feature = "multiagent")]
 mod multiagent;
 mod output;
+mod pass_at_k;
 mod target;
 mod telemetry;
 mod timeout;

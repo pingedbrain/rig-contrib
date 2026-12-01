@@ -3,7 +3,8 @@
 //!
 //! AgentCore runs an agent as an ARM64 container that serves its HTTP
 //! protocol contract on port 8080: `POST /invocations` with a JSON body,
-//! answered with JSON or server-sent events, and `GET /ping`. Each runtime
+//! answered with JSON or server-sent events, `GET /ping`, and the WebSocket
+//! `/ws`, where each text message is one JSON prompt. Each runtime
 //! session (the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header) is one
 //! conversation. [`AgentCoreApp`] serves that contract for a Rig agent:
 //!
@@ -56,6 +57,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, Sse};
@@ -252,6 +254,13 @@ impl AgentCoreApp {
     /// [`history_store`](Self::history_store), the summary is written to the
     /// store's log in place of the messages it replaces, which the log keeps in
     /// its history.
+    ///
+    /// Each attempt is traced as an `agentcore.summarize` span under the
+    /// invocation span. It records the messages summarized and kept, the
+    /// outcome (`summarized`, `skipped_changed`, `skipped_nothing_older` or
+    /// `failed`), and the summarizer's token usage when the provider reports
+    /// it. The prompt and the summary text are recorded only with
+    /// [`record_content`](Self::record_content), as the other GenAI content is.
     #[must_use]
     pub fn summarize_history(
         self,
@@ -353,7 +362,8 @@ impl AgentCoreApp {
         }
     }
 
-    /// The contract's routes, `/invocations` and `/ping`, as an Axum router.
+    /// The contract's routes, `/invocations`, `/ping` and the WebSocket `/ws`,
+    /// as an Axum router.
     pub fn router(self) -> axum::Router {
         let limit = self.inner.max_request_bytes;
         axum::Router::new()
@@ -362,6 +372,7 @@ impl AgentCoreApp {
                 post(invoke).layer(DefaultBodyLimit::max(limit)),
             )
             .route("/ping", get(ping))
+            .route("/ws", get(socket))
             .with_state(self)
     }
 
@@ -438,28 +449,62 @@ async fn invoke(
             );
         }
     };
-    // Held until the run ends, however it ends. Checked before the session is
-    // loaded, so a refused invocation never touches the agent or the history.
-    let slot = match &app.inner.slots {
-        None => None,
-        Some(slots) => match Arc::clone(slots).try_acquire_owned() {
-            Ok(slot) => Some(slot),
-            Err(_) => {
-                return error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "the agent is busy; try again shortly",
-                );
-            }
-        },
+    let streams = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/event-stream"));
+    let session = session_header(&headers).unwrap_or_else(local_id);
+    let Some(run) = start_run(&app, &headers, session, invocation.prompt) else {
+        return error(StatusCode::TOO_MANY_REQUESTS, BUSY);
     };
-    // Open for the whole run, however it ends. Opened after the slot, so a
-    // refused invocation does not flip the status.
-    let busy = app.track_task();
-    let session = headers
+    if streams {
+        stream(app, run)
+    } else {
+        let span = run.span.clone();
+        whole(app, run.session, run.prompt, run.slot, run.busy)
+            .instrument(span)
+            .await
+    }
+}
+
+const BUSY: &str = "the agent is busy; try again shortly";
+
+/// The session the caller names in the session header, when it names one.
+fn session_header(headers: &HeaderMap) -> Option<String> {
+    headers
         .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
-        .map_or_else(local_id, str::to_owned);
+        .map(str::to_owned)
+}
+
+/// A run the app has accepted: its session and prompt, its span, and the slot
+/// and busy guard that count it against the app's limits and `/ping`.
+struct Run {
+    session: String,
+    prompt: String,
+    span: tracing::Span,
+    slot: Option<OwnedSemaphorePermit>,
+    busy: BusyGuard,
+}
+
+/// Start a run, or `None` when the app is at its concurrency cap. Checked
+/// before the session is loaded, so a refused run never touches the agent or
+/// the history.
+fn start_run(
+    app: &AgentCoreApp,
+    headers: &HeaderMap,
+    session: String,
+    prompt: String,
+) -> Option<Run> {
+    // Held until the run ends, however it ends.
+    let slot = match &app.inner.slots {
+        None => None,
+        Some(slots) => Some(Arc::clone(slots).try_acquire_owned().ok()?),
+    };
+    // Open for the whole run, however it ends. Opened after the slot, so a
+    // refused run does not flip the status.
+    let busy = app.track_task();
     // The invocation is the agent run AgentCore Evaluations looks for: an
     // `invoke_agent` span (Rig adopts it as the run's span, so it makes none
     // of its own), with the prompt and the answer when content is recorded.
@@ -477,26 +522,18 @@ async fn invoke(
         agentcore.invocation.agent_response = tracing::field::Empty,
     );
     if app.inner.records_invocation_content() {
-        span.record("gen_ai.task.input", invocation.prompt.as_str());
-        span.record(
-            "agentcore.invocation.user_prompt",
-            invocation.prompt.as_str(),
-        );
+        span.record("gen_ai.task.input", prompt.as_str());
+        span.record("agentcore.invocation.user_prompt", prompt.as_str());
     }
     // Without an OpenTelemetry layer there is nothing to continue: fine.
-    let _ = rig_otel::set_session(&span, session.clone(), Some(rig_otel::extract(&headers)));
-
-    let streams = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/event-stream"));
-    if streams {
-        stream(app, session, invocation.prompt, span, slot, busy)
-    } else {
-        whole(app, session, invocation.prompt, slot, busy)
-            .instrument(span)
-            .await
-    }
+    let _ = rig_otel::set_session(&span, session.clone(), Some(rig_otel::extract(headers)));
+    Some(Run {
+        session,
+        prompt,
+        span,
+        slot,
+        busy,
+    })
 }
 
 /// The session's conversation as a request sends it: the newest messages
@@ -506,8 +543,14 @@ async fn history_of(inner: &Inner, session: &str) -> Result<Vec<Message>, Histor
     let mut messages = inner.history.load(session).await?;
     if let Some(summarizing) = &inner.summarizing
         && messages.len() > summarizing.trigger_messages
-        && let Some(summarized) =
-            summarize(inner.history.as_ref(), summarizing, session, &messages).await
+        && let Some(summarized) = summarize(
+            inner.history.as_ref(),
+            summarizing,
+            session,
+            &messages,
+            inner.records_invocation_content(),
+        )
+        .await
     {
         messages = summarized;
     }
@@ -541,7 +584,7 @@ async fn whole(
     let history = match within(deadline, history_of(inner, &session)).await {
         Ok(Ok(history)) => history,
         Ok(Err(failure)) => {
-            tracing::warn!(error = %failure, "could not load the conversation");
+            tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not load the conversation");
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the conversation could not be loaded",
@@ -571,7 +614,7 @@ async fn whole(
             Json(json!({"response": answer, "status": "success"})).into_response()
         }
         Ok(Err(failure)) => {
-            tracing::warn!(error = %failure, "agent run failed");
+            tracing::warn!(error = %logged(inner.records_invocation_content(), "run_failed", &failure), "agent run failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, "the agent run failed")
         }
     }
@@ -622,20 +665,37 @@ async fn save(inner: &Inner, session: &str, messages: Vec<Message>) {
         None => inner.window.as_ref(),
     };
     if let Err(failure) = inner.history.append(session, messages, window).await {
-        tracing::warn!(error = %failure, "could not save the conversation");
+        tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not save the conversation");
     }
 }
 
-/// Stream the reply as server-sent events: `{"text": ...}` as the model
-/// writes, then `{"response": ...}` with the whole answer, or `{"error": ...}`.
-fn stream(
+/// Stream the reply as server-sent events, one JSON object per event.
+fn stream(app: AgentCoreApp, run: Run) -> Response {
+    let body = futures::stream::unfold(events(app, run, false), |mut receiver| async move {
+        let data = receiver.recv().await?;
+        Some((
+            Ok::<_, Infallible>(Event::default().data(data.to_string())),
+            receiver,
+        ))
+    });
+    Sse::new(body).into_response()
+}
+
+/// The run's events as JSON objects: `{"text": ...}` as the model writes, then
+/// `{"response": ...}` with the whole answer, or `{"error": ...}`. The run goes
+/// on in a spawned task; the receiver ends when it does.
+fn events(
     app: AgentCoreApp,
-    session: String,
-    prompt: String,
-    span: tracing::Span,
-    slot: Option<OwnedSemaphorePermit>,
-    busy: BusyGuard,
-) -> Response {
+    run: Run,
+    cancel_on_disconnect: bool,
+) -> mpsc::UnboundedReceiver<serde_json::Value> {
+    let Run {
+        session,
+        prompt,
+        span,
+        slot,
+        busy,
+    } = run;
     let (sender, receiver) = mpsc::unbounded_channel::<serde_json::Value>();
     tokio::spawn(
         async move {
@@ -646,7 +706,7 @@ fn stream(
             let history = match within(deadline, history_of(inner, &session)).await {
                 Ok(Ok(history)) => history,
                 Ok(Err(failure)) => {
-                    tracing::warn!(error = %failure, "could not load the conversation");
+                    tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not load the conversation");
                     let _ = sender.send(json!({"error": "the conversation could not be loaded"}));
                     return;
                 }
@@ -663,7 +723,17 @@ fn stream(
             };
             let mut run = request.stream();
             loop {
-                let item = match within(deadline, run.next()).await {
+                // Only the agent's run is cancelled when the client goes (and only
+                // on /ws). Saving a finished answer is not, so it is always kept.
+                let next = if cancel_on_disconnect {
+                    tokio::select! {
+                        () = sender.closed() => return,
+                        next = within(deadline, run.next()) => next,
+                    }
+                } else {
+                    within(deadline, run.next()).await
+                };
+                let item = match next {
                     Ok(Some(item)) => item,
                     Ok(None) => break,
                     Err(_) => {
@@ -687,7 +757,7 @@ fn stream(
                     }
                     Ok(_) => {}
                     Err(failure) => {
-                        tracing::warn!(error = %failure, "agent run failed");
+                        tracing::warn!(error = %logged(inner.records_invocation_content(), "run_failed", &failure), "agent run failed");
                         let _ = sender.send(json!({"error": "the agent run failed"}));
                         return;
                     }
@@ -697,14 +767,227 @@ fn stream(
         }
         .instrument(span),
     );
-    let events = futures::stream::unfold(receiver, |mut receiver| async move {
-        let data = receiver.recv().await?;
-        Some((
-            Ok::<_, Infallible>(Event::default().data(data.to_string())),
-            receiver,
-        ))
-    });
-    Sse::new(events).into_response()
+    receiver
+}
+
+/// A text message on `/ws`: the `/invocations` body, with the session it
+/// names when the upgrade request named none.
+#[derive(Deserialize)]
+struct WsRequest {
+    prompt: String,
+    session_id: Option<String>,
+}
+
+/// `GET /ws`: a WebSocket where each text message is one `/invocations` body
+/// and the answer comes back as frames carrying the same events as the
+/// server-sent ones, plus `session_id` and `message_type`. Each message is
+/// limited to `max_request_bytes`.
+async fn socket(
+    State(app): State<AgentCoreApp>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let limit = app.inner.max_request_bytes;
+    let named = session_header(&headers);
+    upgrade
+        .max_message_size(limit)
+        .max_frame_size(limit)
+        .on_upgrade(move |socket| converse(app, headers, named, socket))
+}
+
+/// One connection. A run's frames go out as they come, while the socket is
+/// still read, so pings are answered and a close is seen during a run. A
+/// message that arrives during a run gets a busy error frame: a connection has
+/// at most one run in flight. A message that cannot be used gets an error
+/// frame, and the connection stays open. When the connection ends, its run is
+/// cancelled.
+async fn converse(
+    app: AgentCoreApp,
+    headers: HeaderMap,
+    named: Option<String>,
+    mut socket: WebSocket,
+) {
+    let limit = app.inner.max_request_bytes;
+    // The session for messages that name none, when the upgrade named none.
+    let fallback = local_id();
+    let mut running: Option<Running> = None;
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let text = match incoming {
+                    Some(Ok(WsMessage::Text(text))) => text,
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    // Ping and pong are answered by the socket itself.
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+                    Some(Ok(WsMessage::Binary(_))) => {
+                        if !send(&mut socket, error_frame(BINARY)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Over the message limit, or a broken frame: say why, then close.
+                    Some(Err(_)) => {
+                        let frame = error_frame(&format!(
+                            "the message could not be read; a message is limited to {limit} bytes"
+                        ));
+                        let _ = send(&mut socket, frame).await;
+                        break;
+                    }
+                };
+                if running.is_some() {
+                    if !send(&mut socket, error_frame(BUSY)).await {
+                        break;
+                    }
+                    continue;
+                }
+                let request = match serde_json::from_str::<WsRequest>(text.as_str()) {
+                    Ok(request) => request,
+                    Err(_) => {
+                        if !send(&mut socket, error_frame(BAD_MESSAGE)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let session = named
+                    .clone()
+                    .or_else(|| request.session_id.filter(|id| !id.is_empty()))
+                    .unwrap_or_else(|| fallback.clone());
+                match start_run(&app, &headers, session.clone(), request.prompt) {
+                    Some(run) => {
+                        running = Some(Running {
+                            session,
+                            events: events(app.clone(), run, true),
+                            stashed: None,
+                        });
+                    }
+                    None => {
+                        if !send(&mut socket, error_frame(BUSY)).await {
+                            break;
+                        }
+                    }
+                }
+            }
+            next = next_event(&mut running), if running.is_some() => match next {
+                Some(frame) => {
+                    if !send(&mut socket, frame).await {
+                        break;
+                    }
+                }
+                None => running = None,
+            },
+        }
+    }
+}
+
+/// The run in flight on a connection.
+struct Running {
+    session: String,
+    events: mpsc::UnboundedReceiver<serde_json::Value>,
+    /// An event read while text was gathered, sent on the next call.
+    stashed: Option<serde_json::Value>,
+}
+
+const BINARY: &str = "binary messages are not supported; send a text message holding a JSON object";
+const BAD_MESSAGE: &str = "the message must be a JSON object with a \"prompt\" string";
+
+/// Send one JSON frame. False when the client has gone.
+async fn send(socket: &mut WebSocket, frame: serde_json::Value) -> bool {
+    socket
+        .send(WsMessage::Text(frame.to_string().into()))
+        .await
+        .is_ok()
+}
+
+/// Text deltas that arrive within this window go out in one frame, so a model
+/// that streams a token at a time sends at most 100 text frames a second. The
+/// WebSocket frame rate limit is 250 frames a second per connection.
+const TEXT_WINDOW: Duration = Duration::from_millis(10);
+
+/// Text gathered into one frame stops at this many bytes, well under the
+/// 64 KB frame limit.
+const TEXT_FRAME_BYTES: usize = 16 * 1024;
+
+/// The WebSocket frame size limit AgentCore Runtime enforces.
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// The next frame of the run in flight, or `None` when that run has ended.
+/// Waits forever when no run is in flight; the caller's condition rules that out.
+async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> {
+    let Some(running) = running else {
+        return std::future::pending().await;
+    };
+    let event = match running.stashed.take() {
+        Some(event) => event,
+        None => running.events.recv().await?,
+    };
+    let Some(mut text) = text_of(&event).map(str::to_owned) else {
+        return Some(frame(&event, &running.session));
+    };
+    let window = tokio::time::sleep(TEXT_WINDOW);
+    tokio::pin!(window);
+    while text.len() < TEXT_FRAME_BYTES {
+        tokio::select! {
+            () = &mut window => break,
+            next = running.events.recv() => match next {
+                None => break,
+                Some(next) => match text_of(&next) {
+                    Some(more) => text.push_str(more),
+                    None => {
+                        running.stashed = Some(next);
+                        break;
+                    }
+                },
+            },
+        }
+    }
+    Some(frame(&json!({"text": text}), &running.session))
+}
+
+fn text_of(event: &serde_json::Value) -> Option<&str> {
+    event.get("text").and_then(serde_json::Value::as_str)
+}
+
+/// An event from [`events`] as a frame: the same object, with the session and
+/// the kind of message it is. A frame over the 64 KB limit becomes an error
+/// frame, since the connection would otherwise be closed.
+fn frame(event: &serde_json::Value, session: &str) -> serde_json::Value {
+    let kind = if event.get("error").is_some() {
+        "error"
+    } else if event.get("response").is_some() {
+        "agent_response"
+    } else {
+        "agent_text"
+    };
+    let mut frame = event.clone();
+    if let Some(object) = frame.as_object_mut() {
+        object.insert("session_id".to_owned(), json!(session));
+        object.insert("message_type".to_owned(), json!(kind));
+    }
+    if frame.to_string().len() > MAX_FRAME_BYTES {
+        return error_frame(
+            "the reply is larger than the 64 KB WebSocket frame limit; its text was streamed in agent_text frames, or use /invocations",
+        );
+    }
+    frame
+}
+
+fn error_frame(message: &str) -> serde_json::Value {
+    json!({"error": message, "status": "error", "message_type": "error"})
+}
+
+/// What a log line says about a failure. A provider's error text can echo the
+/// prompt, so it is logged only with `record_content`; otherwise its kind is.
+pub(crate) fn logged(
+    record_content: bool,
+    kind: &'static str,
+    failure: &dyn std::fmt::Display,
+) -> String {
+    if record_content {
+        failure.to_string()
+    } else {
+        kind.to_owned()
+    }
 }
 
 /// Record the agent's answer on the invocation span, the current one.

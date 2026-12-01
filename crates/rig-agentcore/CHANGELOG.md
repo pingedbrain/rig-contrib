@@ -4,8 +4,41 @@ Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
 ## Unreleased
 
-- Fix: `AgentCoreApp` no longer turns off content recording that the agent turned on. Without `AgentCoreApp::record_content`, the agent's `record_content_telemetry(true)` now applies to its spans; before, the app passed `false` on every invocation. `record_content(true)` or `record_content(false)` still overrides the agent. The invocation span's prompt and answer fields follow `record_content` only, so they need `record_content(true)`.
-- Docs: content recording is documented the same way as in the other crates.
+- Fix: an agent built with `record_content_telemetry(true)` now records content when it is served through `AgentCoreApp`, unless the app sets `record_content(false)`. Before, the app passed `false` on every invocation and overrode the agent. `record_content(true)` or `record_content(false)` on the app still overrides the agent. The invocation span's prompt and answer fields follow `record_content(true)` only.
+
+## 0.47.10 (2026-12-01)
+
+- No changes; released with the other crates.
+
+## 0.47.9 (2026-12-01)
+
+- No changes; released with the other crates.
+
+## 0.47.8 (2026-11-30)
+
+- No changes; released with the other crates.
+
+## 0.47.7 (2026-11-29)
+
+- No changes; released with the other crates.
+
+## 0.47.6 (2026-11-28)
+
+- Example `serve`: `RIG_MODEL=opencode-go/<model>` (key in `OPENCODE_GO_API_KEY`) or `RIG_MODEL=<id>` (OpenRouter) picks a live model, as in the other examples; `OPENROUTER_MODEL` still works when `RIG_MODEL` is unset. Unset, it stays scripted.
+- `/ws`: a WebSocket endpoint on the contract's path, beside `/invocations` and `/ping`. Each JSON text message takes the `/invocations` body; replies are frames with the same events, plus `session_id` and `message_type`. Text deltas are gathered per 10 ms, and frames stay under AgentCore's 64 KB limit; one run is in flight per connection.
+- A `/ws` run stops when its client disconnects, and its turn is not saved. `/invocations` is unchanged.
+
+## 0.47.5 (2026-11-28)
+
+- Examples: `serve` exports traces over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, so its spans can be seen locally. Unset, it sets up no telemetry, as before. The example takes rig-otel's `otlp` feature as a dev-dependency; the library is unchanged.
+- Docs: the step-6 observability steps in the README serve the app as `AgentCoreApp::new(agent).record_content(true)`, since the app's setting overrides the agent's. The body limit is 2 MiB (was "2 MB").
+
+- Docs: `AgentCoreApp::record_content` always overrides the agent's `record_content_telemetry`, so the agent's setting is ignored when served through the app. To record prompt and answer content, call `.record_content(true)` on the app. This is planned to change in 0.48 (PR #42), so that an unset app setting keeps the agent's.
+
+## 0.47.4 (2026-11-27)
+
+- Fix: a failed summary or agent run no longer logs the provider's error text unless `record_content` is set. The log names the failure kind (`run_failed`, `empty_reply`, `store_error`) instead. The same applies to the conversation load and save warnings.
+- Each summary attempt runs in an `agentcore.summarize` span under the invocation span, with the messages summarized and kept, the outcome (`summarized`, `skipped_changed`, `skipped_nothing_older` or `failed`) and the summarizer's token usage. Success logs an info event; failure keeps its warning. The prompt and summary are recorded only with `record_content`.
 - `serve()` logs a `warn` when `PORT` is set but is not a port number, and serves on 8080 as
   before, so the app stays reachable. The warning names the value.
 - Docs: content recording is documented the same way as in the other crates, and `AgentCoreApp::record_content` overrides the agent's own setting.

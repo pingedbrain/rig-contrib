@@ -374,6 +374,10 @@ impl Evaluator for AgentCoreEvaluator {
         &self.evaluator_id
     }
 
+    fn pass_cutoff(&self) -> Option<f64> {
+        Some(self.threshold)
+    }
+
     fn evaluate<'a>(
         &'a self,
         case: &'a Case,

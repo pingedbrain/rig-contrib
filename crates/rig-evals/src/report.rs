@@ -1,5 +1,6 @@
 //! What an experiment found, and its JSON, JUnit and Markdown forms.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -7,6 +8,10 @@ use rig_core::completion::Usage;
 use serde::{Deserialize, Serialize};
 
 use crate::{Score, ToolCall, Turn};
+
+mod compare;
+
+pub use compare::{CaseChange, Comparison, EvaluatorDelta};
 
 /// One run of the target on a case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +111,25 @@ pub struct EvaluatorSummary {
     /// `count`, `pass_rate` and `mean`.
     #[serde(default)]
     pub not_applicable: usize,
+    /// pass@k with k = the repetitions: an estimate of the chance that at
+    /// least one of k trials of a case passed, averaged over the cases with
+    /// at least k applicable trials (`None` when there are none). A case
+    /// with fewer applicable trials (for example, one with N/A trials) is
+    /// left out. Errored trials count as scores, as in `pass_rate`. Equals
+    /// `pass_rate` with one repetition. See [`Report::pass_at_k`].
+    #[serde(default)]
+    pub pass_at_k: Option<f64>,
+    /// pass^k with k = the repetitions: an estimate of the chance that all k
+    /// trials of a case passed, averaged the same way (cases with fewer than
+    /// k applicable trials are left out; errored trials count as scores, as
+    /// in `pass_rate`). See [`Report::pass_hat_k`].
+    #[serde(default)]
+    pub pass_hat_k: Option<f64>,
+    /// The score at or above which the evaluator passes a run, when it has
+    /// one (an [`LlmJudge`](crate::LlmJudge)'s threshold). `None` otherwise;
+    /// left out of the JSON then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_cutoff: Option<f64>,
 }
 
 /// Model tokens over all trials.
@@ -170,18 +194,18 @@ pub struct Report {
 }
 
 impl Report {
-    /// Summarize `trials`, scored by `evaluators` with minimum pass rates
-    /// `thresholds` (1 for the others).
+    /// Summarize `trials`, scored by `evaluators` (each with its pass cutoff,
+    /// if any) with minimum pass rates `thresholds` (1 for the others).
     pub(crate) fn new(
         experiment: String,
         repetitions: usize,
         trials: Vec<TrialResult>,
-        evaluators: &[String],
+        evaluators: &[(String, Option<f64>)],
         thresholds: &[(String, f64)],
     ) -> Self {
         let summary: Vec<EvaluatorSummary> = evaluators
             .iter()
-            .map(|evaluator| {
+            .map(|(evaluator, pass_cutoff)| {
                 let scores = trials
                     .iter()
                     .flat_map(|trial| &trial.scores)
@@ -212,6 +236,9 @@ impl Report {
                     pass_rate: per(passed as f64),
                     mean: per(sum),
                     not_applicable,
+                    pass_at_k: mean_over_cases(&trials, evaluator, repetitions, pass_at),
+                    pass_hat_k: mean_over_cases(&trials, evaluator, repetitions, pass_hat),
+                    pass_cutoff: *pass_cutoff,
                 }
             })
             .collect();
@@ -276,6 +303,24 @@ impl Report {
             .iter()
             .find(|summary| summary.evaluator == evaluator)
             .map(|summary| summary.pass_rate)
+    }
+
+    /// An evaluator's pass@k estimate (Chen et al. 2021): per case, the chance
+    /// that at least one of `k` of its trials passed, from its `n` applicable
+    /// trials with `c` passed, as `1 - C(n - c, k) / C(n, k)`; then the mean
+    /// over the cases with `n >= k`. Cases with fewer applicable trials (for
+    /// example, N/A trials) are left out; errored trials count as scores, as in
+    /// `pass_rate`. `None` when `k` is 0 or no case has `k` trials.
+    /// With `k = n` it is the share of cases with any pass.
+    pub fn pass_at_k(&self, evaluator: &str, k: usize) -> Option<f64> {
+        mean_over_cases(&self.trials, evaluator, k, pass_at)
+    }
+
+    /// An evaluator's pass^k (tau-bench): per case, the chance that all `k`
+    /// of its trials passed, as `C(c, k) / C(n, k)`; then the mean over the
+    /// cases with `n >= k`. `None` when `k` is 0 or no case has `k` trials.
+    pub fn pass_hat_k(&self, evaluator: &str, k: usize) -> Option<f64> {
+        mean_over_cases(&self.trials, evaluator, k, pass_hat)
     }
 
     /// The report as pretty-printed JSON.
@@ -403,7 +448,24 @@ impl Report {
             self.trials.len() / self.repetitions.max(1),
             self.repetitions
         );
-        md.push_str("| Evaluator | Pass rate | Threshold | Mean | Passed | Result |\n|---|---|---|---|---|---|\n");
+        // pass@k and pass^k only say something beyond the pass rate with repetitions.
+        let multi = self.repetitions > 1;
+        // The pass cutoff is a column only when some evaluator has one.
+        let cutoffs = self
+            .summary
+            .iter()
+            .any(|summary| summary.pass_cutoff.is_some());
+        let mut header = vec!["Evaluator", "Pass rate"];
+        if multi {
+            header.extend(["pass@k", "pass^k"]);
+        }
+        header.push("Min pass rate");
+        if cutoffs {
+            header.push("Pass cutoff");
+        }
+        header.extend(["Mean", "Passed", "Result"]);
+        let _ = writeln!(md, "| {} |", header.join(" | "));
+        let _ = writeln!(md, "|{}", "---|".repeat(header.len()));
         for (summary, threshold) in self.summary.iter().zip(&self.thresholds) {
             let applicable = summary.count > 0;
             let (rate, mean) = if applicable {
@@ -424,14 +486,29 @@ impl Report {
                 (true, true) => "pass",
                 (true, false) => "FAIL",
             };
-            let _ = writeln!(
-                md,
-                "| {} | {rate} | {:.0}% | {mean} | {}/{}{not_applicable} | {result} |",
-                cell(&summary.evaluator),
-                threshold.min_pass_rate * 100.0,
-                summary.passed,
-                summary.count,
-            );
+            let mut cells = vec![cell(&summary.evaluator), rate];
+            if multi {
+                let percent = |value: Option<f64>| {
+                    value.map_or("N/A".to_owned(), |v| format!("{:.0}%", v * 100.0))
+                };
+                cells.push(percent(summary.pass_at_k));
+                cells.push(percent(summary.pass_hat_k));
+            }
+            cells.push(format!("{:.0}%", threshold.min_pass_rate * 100.0));
+            if cutoffs {
+                cells.push(
+                    summary
+                        .pass_cutoff
+                        .map_or("-".to_owned(), |cutoff| format!("{cutoff}")),
+                );
+            }
+            cells.push(mean);
+            cells.push(format!(
+                "{}/{}{not_applicable}",
+                summary.passed, summary.count
+            ));
+            cells.push(result.to_owned());
+            let _ = writeln!(md, "| {} |", cells.join(" | "));
         }
         let judges = if self.judge_tokens == Tokens::default() {
             String::new()
@@ -470,6 +547,59 @@ impl Report {
         }
         md
     }
+}
+
+/// The mean of `estimate(n, c, k)` over the cases of `evaluator`, where `n`
+/// is a case's applicable trials and `c` how many passed. Cases the estimate
+/// is undefined for (`n < k`) are left out; `None` when none is left.
+fn mean_over_cases(
+    trials: &[TrialResult],
+    evaluator: &str,
+    k: usize,
+    estimate: fn(usize, usize, usize) -> Option<f64>,
+) -> Option<f64> {
+    let mut per_case: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for result in trials {
+        let scores = result
+            .scores
+            .iter()
+            .filter(|score| score.evaluator == evaluator && !score.not_applicable);
+        for score in scores {
+            let (n, c) = per_case.entry(result.trial.case_id.as_str()).or_default();
+            *n += 1;
+            *c += usize::from(score.passed);
+        }
+    }
+    let values: Vec<f64> = per_case
+        .values()
+        .filter_map(|&(n, c)| estimate(n, c, k))
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    Some(values.iter().sum::<f64>() / values.len() as f64)
+}
+
+/// Chen et al.'s pass@k for one case: `1 - C(n - c, k) / C(n, k)`.
+fn pass_at(n: usize, c: usize, k: usize) -> Option<f64> {
+    ratio(n - c.min(n), n, k).map(|miss| 1.0 - miss)
+}
+
+/// tau-bench's pass^k for one case: `C(c, k) / C(n, k)`.
+fn pass_hat(n: usize, c: usize, k: usize) -> Option<f64> {
+    ratio(c.min(n), n, k)
+}
+
+/// `C(a, k) / C(n, k)` in product form, so no binomial is computed and
+/// nothing overflows. Zero when `a < k`; `None` when `k` is 0 or above `n`.
+fn ratio(a: usize, n: usize, k: usize) -> Option<f64> {
+    if k == 0 || k > n {
+        return None;
+    }
+    let product = (0..k).fold(1.0, |acc, i| {
+        acc * (a.saturating_sub(i) as f64) / ((n - i) as f64)
+    });
+    Some(product)
 }
 
 /// Add `usage` to `tokens`; a total not reported is input plus output.

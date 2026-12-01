@@ -156,6 +156,7 @@ impl SwarmBuilder {
     }
 
     /// How long one agent's turn may take. Defaults to 5 minutes.
+    #[doc(alias = "node_timeout")]
     pub fn agent_timeout(mut self, timeout: Duration) -> Self {
         self.agent_timeout = timeout;
         self
@@ -762,11 +763,12 @@ impl Swarm {
                         let limit = inner.max_handoffs;
                         return Err(trail.fail(SwarmFailure::MaxHandoffs { limit }));
                     }
-                    // A span event of the run: where the work went, and why.
+                    // A span event of the run: where the work went. The message is
+                    // prompt content, so only its length goes to telemetry.
                     tracing::info!(
                         swarm.from = %handoff.from,
                         swarm.to = %handoff.to,
-                        swarm.message = %handoff.message,
+                        swarm.message_chars = handoff.message.chars().count(),
                         "swarm.handoff"
                     );
                     current = next;
@@ -790,8 +792,11 @@ impl Swarm {
                         // next run_as then repeats the last turn.
                         let saved =
                             snapshot(&trail, &member.name, &message, Some(response.output()));
-                        if let Err(error) = checkpoints.save(id, &saved).await {
-                            tracing::warn!(%error, "could not mark the swarm run finished");
+                        if checkpoints.save(id, &saved).await.is_err() {
+                            tracing::warn!(
+                                kind = "checkpoint",
+                                "could not mark the swarm run finished"
+                            );
                         }
                     }
                     return Ok(SwarmRun {

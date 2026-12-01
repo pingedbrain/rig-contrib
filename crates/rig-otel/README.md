@@ -13,6 +13,16 @@ what a backend needs beyond the spans:
 | **Sessions** | `set_session` gives a span and everything under it a `session.id`, which travels as W3C baggage to the services it calls. |
 | **Across processes** | `inject` and `extract` carry `traceparent` and `baggage` in HTTP headers, so an agent calling another (A2A, MCP) makes one trace. |
 
+Dependencies for the first example:
+
+```toml
+[dependencies]
+rig-otel = "0.47"
+tracing = "0.1"
+tracing-opentelemetry = "0.33"
+http = "1"
+```
+
 ```rust
 use rig_agent::Agent;
 use tracing::Instrument;
@@ -23,13 +33,13 @@ fn setup() -> Result<rig_otel::Telemetry, rig_otel::InitError> {
     rig_otel::init()
 }
 
-// A conversation: every span under it carries session.id.
+// A conversation: the agent run and every span under it carry session.id.
 async fn converse(
     agent: Agent,
     session_id: String,
     message: String,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let span = tracing::info_span!("conversation");
+    let span = rig_otel::agent_span(agent.name().unwrap_or("agent"));
     rig_otel::set_session(&span, session_id, None)?;
     let answer = async { agent.prompt(message).await }.instrument(span).await?;
     Ok(answer.to_string())
@@ -47,6 +57,14 @@ fn serve_call(span: &tracing::Span, request: &http::Request<()>) -> Result<(), t
 }
 ```
 
+Use `agent_span` for the outer span of a run, as above. It is named `invoke_agent <agent>`
+and carries `gen_ai.operation.name = invoke_agent` and `gen_ai.agent.name`, which is what
+GenAI backends look for. Rig creates its own `invoke_agent` span only when no span is
+enabled around the run. Inside an enabled outer span, such as `info_span!("conversation")`,
+Rig adopts that span as the run's, so no `invoke_agent` span is exported. With `agent_span`
+the run's span is `invoke_agent`, but Rig does not record the run's prompt, answer or usage
+on it.
+
 `init()` exports to the endpoint in `OTEL_EXPORTER_OTLP_ENDPOINT`, or to the OTLP HTTP
 default `http://localhost:4318` when that is unset. Starting without a collector does not
 fail: exports run in the background and fail there. `force_flush()` returns the export
@@ -58,12 +76,31 @@ as Jaeger, rejects them, while traces still arrive.
 own span and metric exporters (in-memory ones in tests), and `build()` hands you the
 subscriber to install yourself.
 
+## No traces showing up?
+
+- **Check the endpoint value.** `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or metrics
+  variable) must be an `http` or `https` URL with a host. Anything else, such as
+  `not-a-url`, is reported at startup, and setup still succeeds without a collector.
+- **Turn on logs.** Export failures are warnings, and they reach stderr only when
+  `RUST_LOG` is set: `RUST_LOG=warn` shows them, plus the OpenTelemetry SDK's own error
+  lines. Each warning names the signal (`traces` or `metrics`) and the endpoint. At most
+  one a minute is logged per exporter, with a count of the ones skipped.
+- **Check the collector answers.** `curl -v <endpoint>/v1/traces` should get an HTTP
+  response of any status. "Connection refused" means nothing listens there. A timeout
+  means it is unreachable from this machine.
+- **Check the signal.** A collector that takes traces only, such as Jaeger, rejects
+  metrics. Traces still arrive, so a `metrics` warning alone does not explain missing
+  traces.
+- **Flush before exit.** Dropping `Telemetry` flushes, but ignores export errors. Call
+  `force_flush()` where delivery matters.
+
 ## Metrics
 
 | Name | Unit | Attributes | Source | Closest Strands name |
 |------|------|------------|--------|----------------------|
 | `gen_ai.client.operation.duration` | `s` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.tool.name`, `error.type` | Every GenAI span (`chat`, `execute_tool`, `invoke_agent`), duration of the span. OpenTelemetry GenAI semconv. | none |
-| `gen_ai.client.token.usage` | `{token}` | the same, plus `gen_ai.token.type` (`input` or `output`) | Token usage recorded on a GenAI span. OpenTelemetry GenAI semconv. | none |
+| `gen_ai.client.token.usage` | `{token}` | the same, plus `gen_ai.token.type` (`input` or `output`) | Token usage recorded on a model-call span (`chat`, `embeddings` and the other modality operations). Not on `invoke_agent` or `execute_tool`: their totals repeat the model calls'. OpenTelemetry GenAI semconv. | none |
+| `rig.token.usage` | `{token}` | the same, plus `rig.token.type` (`cache_read`, `cache_creation` or `reasoning`) | Cached input and reasoning tokens reported on a `chat` span. The spec revision checked ([gen-ai-token-metrics.md](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md), `main`, 2026-11-28) has no `gen_ai.token.type` value for them. They are subsets of the input and output counts (cached input is part of input, reasoning is part of output), so do not add them to `gen_ai.client.token.usage`. Not recorded when the provider reports none. | none |
 | `rig.tool.call_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name` | One per `execute_tool` span, so denied and skipped calls count too. | `strands.tool.call_count` |
 | `rig.tool.success_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name` | `execute_tool` spans with `gen_ai.tool.call.outcome` `success`. | `strands.tool.success_count` |
 | `rig.tool.error_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name`, `error.type` | `execute_tool` spans with outcome `error`. `error.type` is `gen_ai.tool.error.type`. | `strands.tool.error_count` |

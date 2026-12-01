@@ -187,7 +187,7 @@ enum Fault {
 }
 
 #[derive(Clone)]
-struct Faulty(Fault);
+struct Faulty(Fault, std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl rig_memory::AsyncStore for Faulty {
     async fn read_log_async(&self, _name: &str) -> std::io::Result<Vec<u8>> {
@@ -225,7 +225,13 @@ impl rig_memory::AsyncStore for Faulty {
 }
 
 impl Faulty {
+    fn new(fault: Fault) -> Self {
+        Self(fault, std::sync::Arc::default())
+    }
+
+    /// Every write attempt is counted, whatever it returns.
     fn write_failure(&self) -> rig_memory::LogWriteError {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match self.0 {
             Fault::Contention => rig_memory::LogWriteError::Changed,
             _ => rig_memory::LogWriteError::Io(std::io::Error::other("secret store internals")),
@@ -237,7 +243,7 @@ impl Faulty {
 async fn a_load_failure_is_an_error_that_names_no_internals() {
     let model = MockCompletionModel::from_turns([MockTurn::text("unused")]);
     let app = AgentCoreApp::new(AgentBuilder::new(model.clone()).build())
-        .history_store(Faulty(Fault::Load));
+        .history_store(Faulty::new(Fault::Load));
     let url = serve(app).await;
 
     let response = invoke(&url, "session-1", "hello").await;
@@ -271,7 +277,7 @@ async fn a_save_failure_still_returns_the_answer() {
     for fault in [Fault::Save, Fault::Contention] {
         let model = MockCompletionModel::from_turns([MockTurn::text("the answer")]);
         let app = AgentCoreApp::new(AgentBuilder::new(model.clone()).build())
-            .history_store(Faulty(fault));
+            .history_store(Faulty::new(fault));
         let url = serve(app).await;
 
         let reply: Value = invoke(&url, "session-1", "question")
@@ -282,4 +288,58 @@ async fn a_save_failure_still_returns_the_answer() {
         assert_eq!(reply.get("response"), Some(&json!("the answer")));
         assert_eq!(model.requests().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn a_save_that_keeps_losing_stops_after_ten_saves_and_still_answers() {
+    let store = Faulty::new(Fault::Contention);
+    let writes = std::sync::Arc::clone(&store.1);
+    let model = MockCompletionModel::from_turns([MockTurn::text("the answer")]);
+    let app = AgentCoreApp::new(AgentBuilder::new(model.clone()).build()).history_store(store);
+    let url = serve(app).await;
+
+    let reply: Value = invoke(&url, "session-1", "question")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply.get("response"), Some(&json!("the answer")));
+    // The save is awaited before the reply, so every attempt has run by now.
+    // The count is SAVE_ATTEMPTS (10), which is private to the crate.
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 10);
+}
+
+#[tokio::test]
+async fn max_sessions_forgets_the_oldest_session_first() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::text("alpha reply"),
+        MockTurn::text("beta reply"),
+        MockTurn::text("alpha again"),
+    ]);
+    let app = AgentCoreApp::new(AgentBuilder::new(model.clone()).build()).max_sessions(1);
+    let url = serve(app).await;
+
+    invoke(&url, "alpha", "alpha first")
+        .await
+        .text()
+        .await
+        .unwrap();
+    // A second session evicts "alpha", the only one kept.
+    invoke(&url, "beta", "beta first")
+        .await
+        .text()
+        .await
+        .unwrap();
+    invoke(&url, "alpha", "alpha second")
+        .await
+        .text()
+        .await
+        .unwrap();
+
+    let seen = sent(&model, 2);
+    assert!(
+        !seen.contains("alpha first") && !seen.contains("alpha reply"),
+        "the evicted session kept its history: {seen}"
+    );
+    assert!(seen.contains("alpha second"), "{seen}");
 }

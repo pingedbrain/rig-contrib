@@ -14,6 +14,8 @@ works with Rig 0.47.
 
 - **[`rig-a2a`](crates/rig-a2a)**: Serve a Rig agent over the A2A protocol (v1.0, and v0.3 for Strands Agents), and call remote A2A agents as Rig tools.  
   [crates.io](https://crates.io/crates/rig-a2a) · [docs](https://docs.rs/rig-a2a)
+- **[`rig-ag-ui`](crates/rig-ag-ui)**: Serve a Rig agent over the AG-UI protocol (v1.0), for CopilotKit and other AG-UI clients, with frontend tools.  
+  [crates.io](https://crates.io/crates/rig-ag-ui) · [docs](https://docs.rs/rig-ag-ui)
 - **[`rig-mcp-server`](crates/rig-mcp-server)**: Serve Rig agents and tools over the Model Context Protocol, over stdio or Streamable HTTP.  
   [crates.io](https://crates.io/crates/rig-mcp-server) · [docs](https://docs.rs/rig-mcp-server)
 - **[`rig-multiagent`](crates/rig-multiagent)**: Swarms of agents that hand work to each other, and graphs of agents and functions; streamed, with a person in the loop, resumable from checkpoints.  
@@ -22,8 +24,12 @@ works with Rig 0.47.
   [crates.io](https://crates.io/crates/rig-otel) · [docs](https://docs.rs/rig-otel)
 - **[`rig-evals`](crates/rig-evals)**: Evaluate Rig agents: datasets, built-in and LLM-judge evaluators, AWS AgentCore Evaluations, pass-rate thresholds for CI, JUnit/JSON/Markdown reports.  
   [crates.io](https://crates.io/crates/rig-evals) · [docs](https://docs.rs/rig-evals)
+- **[`rig-web`](crates/rig-web)**: Web fetch and search tools for Rig agents, with an SSRF guard that blocks private and metadata addresses, pins connections to vetted IPs and caps response size. Tavily, Brave and SearXNG.  
+  [crates.io](https://crates.io/crates/rig-web) · [docs](https://docs.rs/rig-web)
 - **[`rig-agentcore`](crates/rig-agentcore)**: Run a Rig agent on AWS Bedrock AgentCore Runtime: its HTTP contract, sessions, streaming and the traces AgentCore reads.  
   [crates.io](https://crates.io/crates/rig-agentcore) · [docs](https://docs.rs/rig-agentcore)
+- **[`rig-agentcore-tools`](crates/rig-agentcore-tools)**: Rig tools that run Python, JavaScript and TypeScript in AWS Bedrock AgentCore Code Interpreter, not on the host.  
+  [crates.io](https://crates.io/crates/rig-agentcore-tools) · [docs](https://docs.rs/rig-agentcore-tools)
 
 Each crate stands on its own; add only the ones you need:
 
@@ -50,6 +56,35 @@ flowchart LR
 `rig-otel` is the shared piece. With the `otel` feature of `rig-a2a` and
 `rig-mcp-server` (always on in `rig-agentcore`), a call from one agent to another
 continues the caller's trace and session.
+
+## Settings across crates
+
+Each cell is the builder method on that crate, with its default in brackets. `—` means the crate has no such setting. Turn budgets and content recording for the agent itself come from Rig's `AgentBuilder` (`default_max_turns`, `record_content_telemetry`).
+
+| Concept | rig-a2a | rig-mcp-server | rig-multiagent | rig-otel | rig-evals | rig-agentcore |
+|---|---|---|---|---|---|---|
+| Run timeout | `max_run_duration` (600 s) | `max_run_duration` (600 s) | `execution_timeout` (15 min) on `Swarm` and `Graph`; per step `agent_timeout` (`Swarm`) or `node_timeout` (`Graph`), 5 min | — | `trial_timeout` (off) | `max_run_duration` (no limit) |
+| Concurrency cap | `max_concurrent_tasks` (32) | `max_concurrent_calls` (32) | — | — | `concurrency` (4 trials, not requests) | `max_concurrent_tasks` (no limit) |
+| History window | `history_window` (32,000 tokens) | `history_window` (32,000 tokens) | — | — | — | `history_window` (32,000 tokens) |
+| Max sessions | `max_contexts` (1,000) | `max_sessions` (1,000) | — | — | — | `max_sessions` (1,000) |
+| Request size limit | `max_request_bytes` (2 MiB) | `max_request_bytes` (4 MiB, HTTP only) | — | — | — | `max_request_bytes` (2 MiB) |
+| Content recording | — | — | — | — | — | `record_content` (false) |
+| Bearer token | `bearer_token` on `A2aServer` (none); `bearer_token` on `RemoteAgentBuilder` (none) | `bearer_token` (none, HTTP only) | — | — | — | — |
+| Host allowlist | `allowed_hosts` on `A2aServer` (none, HTTP 403 when set) | `allowed_hosts` (localhost, 127.0.0.1, ::1; HTTP only) | — | — | — | — |
+| Turn budget | — | — | `max_turns_per_agent` (8) | — | — | — |
+
+Session ids are spelled differently in each crate, so they are not a builder setting:
+
+| Crate | Session id |
+|---|---|
+| rig-a2a | `contextId` in the A2A message |
+| rig-mcp-server | `session_id` argument of agent tools |
+| rig-multiagent | — |
+| rig-otel | `session.id` span attribute, set with `set_session` |
+| rig-evals | `session_id` on `TargetOutput::with_session_id`; AgentCore queries use `session.id` |
+| rig-agentcore | `x-amzn-bedrock-agentcore-runtime-session-id` header (`SESSION_HEADER`) |
+
+Doc aliases make the same concept findable under the other crate's name: `max_sessions` for `max_contexts` in rig-a2a, `max_concurrent_tasks` for `max_concurrent_calls` in rig-mcp-server, and `node_timeout` and `agent_timeout` on the two rig-multiagent builders.
 
 ## Verified
 

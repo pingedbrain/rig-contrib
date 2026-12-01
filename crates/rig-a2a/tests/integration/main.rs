@@ -2,10 +2,14 @@
 
 mod client;
 mod compat_auth;
+mod extended_card;
+mod extensions;
 mod history;
+mod host;
 mod limits;
 mod max_turns;
 mod otel;
+mod push;
 mod rich_stream;
 mod serve;
 mod tracing;

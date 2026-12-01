@@ -89,17 +89,24 @@ mod otel;
 #[cfg(not(target_family = "wasm"))]
 mod parts;
 #[cfg(not(target_family = "wasm"))]
+mod push;
+#[cfg(not(target_family = "wasm"))]
 mod server;
 #[cfg(not(target_family = "wasm"))]
 mod v03;
 
+/// The A2A extension a card declares, for [`A2aServer::extension`].
+#[cfg(not(target_family = "wasm"))]
+pub use a2a::AgentExtension;
 #[cfg(not(target_family = "wasm"))]
 pub use client::{
     DEFAULT_TIMEOUT, FileContent, RemoteAgent, RemoteAgentBuilder, RemoteError, RemoteFile, Reply,
     ReplyEvent,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use executor::{A2aExecutor, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MAX_RUN_DURATION};
+pub use executor::{
+    A2aExecutor, DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MAX_RUN_DURATION, activated_extensions,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use history::{DEFAULT_HISTORY_TOKENS, DEFAULT_MAX_CONTEXTS};
 #[cfg(not(target_family = "wasm"))]

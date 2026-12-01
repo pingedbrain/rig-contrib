@@ -1,7 +1,37 @@
 # Changelog
 
-## Unreleased
+## 0.47.10 (2026-12-01)
 
+- No changes; released with the other crates.
+
+## 0.47.9 (2026-12-01)
+
+- Docs: the README's CI section has a GitHub Actions workflow that runs an eval binary, publishes its JUnit file as a test report, appends the Markdown report to the job summary, and fails on `Report::passed()` false.
+
+## 0.47.8 (2026-11-30)
+
+- No changes; released with the other crates.
+
+## 0.47.7 (2026-11-29)
+
+- Reports: an `LlmJudge` or `AgentCoreEvaluator` shows its pass cutoff (its threshold) as a "Pass cutoff" column in Markdown, and as `pass_cutoff` in each evaluator's JSON summary. The column appears only when an evaluator has a cutoff, and the JSON field is left out otherwise. `Evaluator::pass_cutoff` is a new provided method that returns `None` by default.
+
+## 0.47.6 (2026-11-28)
+
+- Markdown: the "Threshold" column is "Min pass rate". It shows the experiment's lowest pass rate that passes, not an evaluator's score cutoff (an `LlmJudge` threshold is not in the report). JSON field names are unchanged.
+- Repetitions: each evaluator's summary has `pass_at_k` (pass@k, Chen et al. 2021) and `pass_hat_k` (pass^k, tau-bench), with k the repetitions; `Report::pass_at_k(name, k)` and `Report::pass_hat_k(name, k)` take any k. Both are in the JSON and, with repetitions above 1, the Markdown table. Reports saved before this load with them unset (`null`). JUnit is unchanged.
+
+## 0.47.5 (2026-11-28)
+
+- Examples: `evals` prints a one-line hint when every trial errored, which a provider rate limit (429) causes, and the README says to lower `concurrency` or run again later.
+
+## 0.47.4 (2026-11-27)
+
+- Privacy: the OpenTelemetry event `gen_ai.evaluation.explanation` is no longer recorded by default. A score's explanation is the judge's text, which can quote the agent's answer or the prompt. `Experiment::record_content(true)` records it again. The report, JSON, JUnit and Markdown outputs keep the explanation as before. Upgrading: an existing trace pipeline that reads this attribute needs `.record_content(true)`.
+- Examples: `evals` takes `RIG_MODEL=opencode-go/<model>` for a live run, as `swarm_graph` does. A live run drops the `equals` evaluator, which only passes byte-exact answers; it judges with `LlmJudge::goal_success`, which reads every turn; and it gives the live agent the facts and apology the cases expect.
+- Docs: on a multi-turn case, `LlmJudge` (and its presets) gets every turn in its prompt, but the verdict and the case's `assertions` are about the final answer. An assertion about an earlier turn should say so ("at any turn, apologizes"), or use `LlmJudge::goal_success`. The prompt itself is unchanged.
+
+- Experiment comparison: `Report::compare(&baseline)` on the candidate report returns a `Comparison`. It gives, per evaluator, the pass-rate and mean deltas (`EvaluatorDelta`); the regressions and fixes, matched by case id (`CaseChange`; a case passes when all its trials pass); the cases only one report has; and the token and latency deltas. `Comparison::to_markdown` and `to_json` render it. Reports already deserialize, so a saved baseline loads with `serde_json::from_str::<Report>`.
 - Dataset errors can name the file: `Dataset::load_named(path)` reads a `.json` or `.jsonl` file like `Dataset::load`, but a parse error is `DatasetError::InFile { path, source }`, whose source is the `Line` error (JSON Lines, with the line number) or the new `Element` error (a JSON array element, with its index from 0), or `Json` for a file that is not an array. `Dataset::load`, `from_json` and `from_jsonl` return the same errors as before. A case id that repeats is logged as a warning at load; loading still accepts it, and `Experiment::run` still refuses it.
 - Docs: the front page and README give the case file shape (a field table and a three-case JSONL sample, single-turn and multi-turn), and note content recording for the OpenTelemetry output.
 - Trial timeout: `Experiment::trial_timeout(Duration)` is opt-in (off by default). A target run over the limit fails its trial with `timed out after <n>s` (an agent keeps its completed turns, as a failed turn does); an evaluator call over it is a failed score labelled `error`. Other trials run on. The limit is per trial and per call, and the turns of one case share it. A timed-out judge's token usage is dropped, so the report's judge tokens undercount. It needs a running tokio runtime. A limit too large for the clock is no limit.

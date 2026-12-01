@@ -2,8 +2,41 @@
 
 Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.10 (2026-12-01)
 
+- No changes; released with the other crates.
+
+## 0.47.9 (2026-12-01)
+
+- Caching hints for MCP 2026-07-28 (SEP-2549): `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list` and static `resources/read` results now set explicit `ttlMs` and `cacheScope` values, so clients can cache the catalog. Before, rmcp filled in `ttlMs: 0` and `private`, which is valid but never cached. Catalog results are `public` with a one-minute TTL, which `McpServer::list_ttl(Duration)` changes; they are `private` when a bearer token guards the endpoint, since a shared cache could then serve them to callers without the token. Template reads are `ttlMs: 0` and `private`, because a callback produces their text. Clients on 2025-11-25 get the same results without the fields.
+
+## 0.47.8 (2026-11-30)
+
+- Docs: the first example lists its dependencies (`rig-mcp-server`, `schemars`, `serde` with `derive`, `serde_json`).
+
+## 0.47.7 (2026-11-29)
+
+- No changes; released with the other crates.
+
+## 0.47.6 (2026-11-28)
+
+- `McpServer::resource_template(uri_template, name, description, mime_type, read)` and `resource_template_presented`, opt-in: RFC 6570 `{name}` templates, listed by `resources/templates/list` and read for matching URIs with percent-decoded variables. Malformed or repeated templates are refused at build; completion takes a template's text as the target.
+- `McpServer::completer(f)`, opt-in: an async function that answers `completion/complete` for prompt arguments and resources. It advertises the `completions` capability only when set, caps values at 100, and refuses unknown prompts, arguments and resources with invalid params. New types `CompletionRequest` and `CompletionTarget`.
+- `McpServer::ping_route()` (opt-in, off by default): the HTTP router also answers `GET /ping` with `{"status": "Healthy"}`, the health route AWS Bedrock AgentCore Runtime recommends for MCP servers. It takes no bearer token and no `Host` check; `/mcp` is unchanged.
+- Titles and icons (MCP 2025-11-25) are opt-in: `McpServer::title()` and `icon()` (one icon per call) for the server, and `tool_presented`, `dynamic_tool_presented`, `resource_presented` and `prompt_presented` with a `Presentation` for each item. Unset fields stay out of the listings. Icon sources must be `http(s)` URLs or `data:` URIs (`BuildError::InvalidIcon`).
+
+## 0.47.5 (2026-11-28)
+
+- Docs: the settings table in the README lists `max_request_bytes` (4 MiB, HTTP 413, Streamable HTTP only).
+
+## 0.47.4 (2026-11-27)
+
+- Logs no longer print the Rig error text. A failed agent call, a failed typed call, and a failed session load or save log a short `kind` and a fixed reason, never the error text, because the text can carry provider output or prompt content. No public API or behavior changed.
+- `McpServer::max_request_bytes(n)`, with `DEFAULT_MAX_REQUEST_BYTES` (4 MiB, the limit the
+  MCP SDK already applied): an HTTP request body over the limit gets 413 Payload Too Large
+  before it is parsed. The default is unchanged. Needs rmcp 3.12.
+
+- Docs: doc alias `max_concurrent_tasks` on `McpServer::max_concurrent_calls`. The root README has a table of the settings across the crates. No names or behavior changed.
 - Examples `typed_tool` and `mcp_echo_server` print one line on failure (`error: could not listen on
   127.0.0.1:3400: ...`, or the `PORT` value that is not a number) instead of Rust's `Debug` output.
 - Docs: the front page shows serving over Streamable HTTP with a bearer token and how an HTTP client connects; the README shows the Claude Code HTTP command and where content recording is set.

@@ -10,6 +10,7 @@ AgentCore runs an agent as an ARM64 container serving its HTTP protocol contract
 |---|---|
 | `POST /invocations` | Takes `{"prompt": "..."}`. Answers `{"response": "...", "status": "success"}`, or server-sent events (`{"text"}` as the model writes, then `{"response"}`) when the caller accepts `text/event-stream`. |
 | `GET /ping` | `{"status": "Healthy"}`, or `"HealthyBusy"` while work is open, with `time_of_last_update`. |
+| `GET /ws` | WebSocket. Each text message takes the `/invocations` body, and the reply comes back as frames. See [WebSocket (/ws)](#websocket-ws). |
 
 ```rust
 use rig_agent::Agent;
@@ -63,6 +64,12 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
   (its compaction is a planning API the caller drives), so this option is built on its
   compaction helpers.
 
+  Each summary attempt is traced as an `agentcore.summarize` span under the invocation span.
+  It records the messages summarized and kept, the outcome (`summarized`, `skipped_changed`,
+  `skipped_nothing_older` or `failed`), and the summarizer's token usage. The prompt and the
+  summary text are recorded only with `record_content`. Success is also an info event, and a
+  failure keeps its warning.
+
   ```rust
   use rig_agent::Agent;
   use rig_agentcore::AgentCoreApp;
@@ -74,12 +81,14 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
 - **Traces:** each invocation runs in an `agentcore.invocation` span that continues the
   caller's trace (`traceparent`) and gives every span under it `session.id`, through
   [`rig-otel`](https://crates.io/crates/rig-otel). With rig-otel's `aws` feature exporting to CloudWatch, that
-  is what AgentCore Observability and AgentCore Evaluations read.
+  is what AgentCore Observability and AgentCore Evaluations read. To see the spans of the
+  `serve` example on your machine, set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example
+  `http://127.0.0.1:4318`) and run it against a collector.
 - **Limits:** all opt-in. `max_concurrent_tasks` caps invocations running at once (past
   the cap, 429 before the agent runs; no cap by default, since AgentCore Runtime gives each
   session its own microVM). `max_run_duration` stops an invocation, summarizing included,
   after a time (504, or an `{"error"}` event when streaming, and its turn is not kept; no
-  limit by default). `max_request_bytes` sets the body limit (default 2 MB, answered with 413).
+  limit by default). `max_request_bytes` sets the body limit (default 2 MiB, answered with 413).
   Outside AgentCore Runtime, a cap around 32 and a ten-minute run limit suit most agents.
 
   ```rust
@@ -115,6 +124,42 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
   or `record_content(false)` overrides that setting for every invocation. The invocation span
   (`gen_ai.task.input`, `gen_ai.task.output`, `agentcore.invocation.*`) has no agent setting to
   follow, so it carries content only with `record_content(true)`.
+
+## WebSocket (/ws)
+
+`/ws` is the contract's WebSocket endpoint, served on the same port beside `/invocations`
+and `/ping`. It needs no setting.
+
+- Upgrade `GET /ws`. The session header (`X-Amzn-Bedrock-AgentCore-Runtime-Session-Id`)
+  names the session. Without it, a message's `session_id` does, or the connection gets its own.
+- Only JSON text messages are accepted: an object with a `prompt`, as the `/invocations` body
+  is. The contract also lists plain text and binary "based on application requirement"; this
+  crate does not read them, and such a message gets an error frame.
+- Replies are frames: `{"text", "session_id", "message_type": "agent_text"}` as the model
+  writes, then `{"response", "session_id", "message_type": "agent_response"}`. Errors are
+  `{"error", "status": "error", "message_type": "error"}`.
+- A connection has one run in flight. A message sent during a run gets a busy error frame.
+  Pings are answered during a run.
+- A message over `max_request_bytes` gets an error frame, and the connection closes.
+- A client that disconnects cancels the agent's run. A reply that has finished is still saved.
+- Open sockets are not capped and have no idle timeout. Bound the runs with
+  `max_concurrent_tasks` and `max_run_duration`.
+
+**Frame limits.** AgentCore Runtime limits a WebSocket
+[frame to 64 KB](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html)
+and a connection to
+[250 frames per second](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html).
+The [troubleshooting page](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-troubleshooting.html)
+says the connection closes when these are exceeded. So:
+
+- A prompt over 64 KB cannot be sent in one frame. `max_request_bytes` (2 MB by default) does
+  not lift the AWS limit.
+- Text deltas go out at most once per 10 ms, so a fast model stays under 100 text frames a
+  second, well inside 250. Deltas are gathered, not dropped.
+- A final reply over 64 KB gets an error frame instead of the answer. Its text was already
+  streamed in `agent_text` frames, or use `/invocations` for it.
+
+The AWS pages give no close codes or ping/pong rules for `/ws`; the WebSocket defaults apply.
 
 ## Verified on AWS
 
@@ -260,7 +305,7 @@ export IMAGE=$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com/$REPO:latest
 
    Send a second call with the same `--runtime-session-id` and a prompt such as
    `What is my name?`. The runtime's logs show that the second request carries the first
-   turn's messages. Without `OPENROUTER_MODEL` and `OPENROUTER_API_KEY` in the runtime's
+   turn's messages. Without `RIG_MODEL` (or `OPENROUTER_MODEL`) and its key in the runtime's
    environment, the example answers with a scripted model. Keep API keys out of plain
    environment variables: use AWS Secrets Manager.
 

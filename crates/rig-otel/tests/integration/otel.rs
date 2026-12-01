@@ -268,6 +268,53 @@ async fn a_trace_and_its_session_cross_into_another_process() {
 }
 
 #[tokio::test]
+async fn an_agent_span_is_the_exported_invoke_agent_run_with_the_session() {
+    let captured = capture(|| async {
+        let span = rig_otel::agent_span("calculator");
+        rig_otel::set_session(&span, "session-9", None).unwrap();
+        run_agent().instrument(span).await;
+    })
+    .await;
+
+    // The outer span is the run's: exactly one invoke_agent, named as
+    // AgentCore and GenAI backends name a run, carrying the session.
+    let runs: Vec<&SpanData> = captured
+        .spans
+        .iter()
+        .filter(|span| operation(span).as_deref() == Some("invoke_agent"))
+        .collect();
+    assert_eq!(
+        runs.len(),
+        1,
+        "{:?}",
+        captured.spans.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    let run = runs[0];
+    assert_eq!(run.name, "invoke_agent calculator");
+    assert_eq!(
+        attribute(run, "gen_ai.agent.name")
+            .map(Value::to_string)
+            .as_deref(),
+        Some("calculator")
+    );
+    // Every span under it, the two model calls and the tool call, is in the session.
+    assert_eq!(
+        captured.spans.len(),
+        4,
+        "{:?}",
+        captured.spans.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    for span in &captured.spans {
+        assert_eq!(
+            attribute(span, SESSION_ID).map(Value::to_string).as_deref(),
+            Some("session-9"),
+            "{}",
+            span.name
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_session_keeps_the_rest_of_the_callers_baggage() {
     let mut headers = http::HeaderMap::new();
     headers.insert(
@@ -489,4 +536,184 @@ async fn tool_calls_and_model_requests_become_rig_metrics() {
     // The existing metrics are still there, unchanged.
     assert!(!find(&points, "gen_ai.client.operation.duration", &[]).is_empty());
     assert!(!find(&points, "gen_ai.client.token.usage", &[]).is_empty());
+}
+
+/// Usage with cached input, cache creation and reasoning tokens reported.
+fn cached_tokens(input: u64, output: u64) -> Usage {
+    let mut usage = tokens(input, output);
+    usage.cached_input_tokens = Some(20);
+    usage.cache_creation_input_tokens = Some(10);
+    usage.reasoning_tokens = Some(1);
+    usage
+}
+
+/// One run whose second model request reports cache and reasoning tokens.
+async fn run_with_cached_tokens() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("call-1", "add", json!({"a": 2, "b": 40})).with_usage(tokens(30, 5)),
+        MockTurn::text("42").with_usage(cached_tokens(50, 2)),
+    ]);
+    let agent = AgentBuilder::new(model)
+        .name("calculator")
+        .tool(Add)
+        .default_max_turns(3)
+        .build();
+    agent.prompt("What is 2 + 40?").await.unwrap();
+}
+
+/// The sum of each histogram's data points: name, sorted attributes, sum.
+fn histogram_sums(captured: &Captured) -> Vec<(String, Vec<(String, String)>, u64)> {
+    let resource_metrics = captured.metrics.get_finished_metrics().unwrap();
+    let last = resource_metrics.last().expect("metrics exported");
+    let mut out = Vec::new();
+    for scope in last.scope_metrics() {
+        for metric in scope.metrics() {
+            if let AggregatedMetrics::U64(MetricData::Histogram(h)) = metric.data() {
+                for p in h.data_points() {
+                    let mut attributes: Vec<(String, String)> = p
+                        .attributes()
+                        .map(|kv| (kv.key.as_str().to_owned(), kv.value.to_string()))
+                        .collect();
+                    attributes.sort();
+                    out.push((metric.name().to_owned(), attributes, p.sum()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn cache_and_reasoning_tokens_become_rig_token_usage() {
+    let captured = capture(run_with_cached_tokens).await;
+    let sums = histogram_sums(&captured);
+    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
+    let kind = |name: &str| ("rig.token.type".to_owned(), name.to_owned());
+
+    // Exactly three points, all from the chat span that reported them: none
+    // from invoke_agent, which carries the same totals.
+    let extra: Vec<_> = sums
+        .iter()
+        .filter(|(metric, _, _)| metric == "rig.token.usage")
+        .collect();
+    assert_eq!(extra.len(), 3, "{sums:#?}");
+    assert!(
+        extra.iter().all(|(_, attrs, _)| attrs.contains(&chat)
+            && !attrs.contains(&(
+                "gen_ai.operation.name".to_owned(),
+                "invoke_agent".to_owned()
+            ))),
+        "{sums:#?}"
+    );
+
+    // One point per kind, and nothing under gen_ai.token.type for these.
+    for (name, expected) in [("cache_read", 20), ("cache_creation", 10), ("reasoning", 1)] {
+        let found: Vec<u64> = sums
+            .iter()
+            .filter(|(metric, attrs, _)| {
+                metric == "rig.token.usage" && attrs.contains(&chat) && attrs.contains(&kind(name))
+            })
+            .map(|(_, _, sum)| *sum)
+            .collect();
+        assert_eq!(found, [expected], "{name}: {sums:#?}");
+    }
+    assert!(
+        !sums.iter().any(
+            |(_, attrs, _)| attrs.iter().any(|(k, v)| k == "gen_ai.token.type"
+                && ["cache_read", "cache_creation", "reasoning"].contains(&v.as_str()))
+        ),
+        "{sums:#?}"
+    );
+
+    // The input and output records are unchanged: the cached and reasoning
+    // tokens are not added to them. The chat spans only: `invoke_agent`
+    // carries the same totals again.
+    let chat_total = |token_type: &str| -> u64 {
+        sums.iter()
+            .filter(|(metric, attrs, _)| {
+                metric == "gen_ai.client.token.usage"
+                    && attrs.contains(&chat)
+                    && attrs.contains(&("gen_ai.token.type".to_owned(), token_type.to_owned()))
+            })
+            .map(|(_, _, sum)| *sum)
+            .sum()
+    };
+    assert_eq!(
+        (chat_total("input"), chat_total("output")),
+        (80, 7),
+        "{sums:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_span_without_cache_or_reasoning_tokens_records_none() {
+    // `run_agent` reports input and output tokens only.
+    let captured = capture(run_agent).await;
+    let sums = histogram_sums(&captured);
+
+    assert!(
+        !sums
+            .iter()
+            .any(|(metric, _, _)| metric == "rig.token.usage"),
+        "{sums:#?}"
+    );
+    // Input and output, one point each for the chat spans.
+    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
+    let token_points: Vec<_> = sums
+        .iter()
+        .filter(|(metric, attrs, _)| metric == "gen_ai.client.token.usage" && attrs.contains(&chat))
+        .collect();
+    assert_eq!(token_points.len(), 2, "{sums:#?}");
+}
+
+/// Token usage is counted once per model call: the `gen_ai.client.token.usage`
+/// points are all `chat` points, and their input and output sums are the
+/// model's usage (80 and 7 for `run_agent`), not the run's totals repeated.
+fn assert_token_usage_counts_model_calls_once(captured: &Captured) {
+    let sums = histogram_sums(captured);
+    let tokens: Vec<_> = sums
+        .iter()
+        .filter(|(metric, _, _)| metric == "gen_ai.client.token.usage")
+        .collect();
+    assert!(!tokens.is_empty(), "{sums:#?}");
+    let chat = ("gen_ai.operation.name".to_owned(), "chat".to_owned());
+    assert!(
+        tokens.iter().all(|(_, attrs, _)| attrs.contains(&chat)),
+        "{sums:#?}"
+    );
+    let total = |token_type: &str| -> u64 {
+        tokens
+            .iter()
+            .filter(|(_, attrs, _)| {
+                attrs.contains(&("gen_ai.token.type".to_owned(), token_type.to_owned()))
+            })
+            .map(|(_, _, sum)| *sum)
+            .sum()
+    };
+    assert_eq!((total("input"), total("output")), (80, 7), "{sums:#?}");
+}
+
+#[tokio::test]
+async fn token_usage_without_an_agent_span_counts_each_model_call_once() {
+    // No span is enabled around the run, so Rig creates the invoke_agent span
+    // and records the run's totals on it. Those totals are not counted again.
+    let captured = capture(run_agent).await;
+    assert!(
+        captured
+            .spans
+            .iter()
+            .any(|span| operation(span).as_deref() == Some("invoke_agent")),
+        "the run has an invoke_agent span"
+    );
+    assert_token_usage_counts_model_calls_once(&captured);
+}
+
+#[tokio::test]
+async fn token_usage_with_an_agent_span_counts_each_model_call_once() {
+    let captured = capture(|| async {
+        let span = rig_otel::agent_span("calculator");
+        run_agent().instrument(span).await;
+    })
+    .await;
+    assert_token_usage_counts_model_calls_once(&captured);
 }

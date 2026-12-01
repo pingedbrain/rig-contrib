@@ -42,6 +42,8 @@ const MAX_TOOL_NAME: usize = 64;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Largest text file a tool result inlines.
 const MAX_INLINE_TEXT: usize = 20_000;
+/// Largest agent card read from a remote agent.
+const MAX_CARD_BYTES: usize = 1024 * 1024;
 
 /// Why a remote agent could not be reached or did not answer.
 #[derive(Debug, thiserror::Error)]
@@ -75,14 +77,16 @@ enum Link {
         http: reqwest::Client,
         url: String,
         bearer: Option<String>,
+        extensions: Vec<String>,
     },
 }
 
-/// Options for [`RemoteAgent`]: a bearer token and a timeout.
+/// Options for [`RemoteAgent`]: a bearer token, extensions to activate, and a timeout.
 #[derive(Debug, Clone)]
 pub struct RemoteAgentBuilder {
     base_url: String,
     bearer: Option<String>,
+    extensions: Vec<String>,
     timeout: Duration,
 }
 
@@ -137,7 +141,8 @@ pub enum ReplyEvent {
 
 impl RemoteAgent {
     /// Connect to the agent whose card is under `base_url`, with no
-    /// credentials and the [`DEFAULT_TIMEOUT`].
+    /// credentials and the [`DEFAULT_TIMEOUT`]. The card is read up to 1 MiB;
+    /// a larger one is a [`RemoteError::Card`].
     pub async fn connect(base_url: &str) -> Result<Self, RemoteError> {
         Self::builder(base_url).connect().await
     }
@@ -147,6 +152,7 @@ impl RemoteAgent {
         RemoteAgentBuilder {
             base_url: base_url.into(),
             bearer: None,
+            extensions: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -191,9 +197,12 @@ impl RemoteAgent {
                     SendMessageResponse::Task(task) => StreamResponse::Task(task),
                     SendMessageResponse::Message(message) => StreamResponse::Message(message),
                 },
-                Link::V03 { http, url, bearer } => {
-                    v03::send(http, url, bearer.as_deref(), &message).await?
-                }
+                Link::V03 {
+                    http,
+                    url,
+                    bearer,
+                    extensions,
+                } => v03::send(http, url, bearer.as_deref(), extensions, &message).await?,
             })
         };
         let answer = tracing::Instrument::instrument(answer, self.call_span());
@@ -209,6 +218,10 @@ impl RemoteAgent {
     /// text as it grows, then [`ReplyEvent::Done`] with the whole answer.
     /// Each event must arrive within the timeout of the one before. An agent
     /// that does not stream yields its whole answer as one `Done`.
+    ///
+    /// Over A2A v0.3, one event may be 16 MiB before its blank line; a longer
+    /// one ends the stream with an error. A v0.3 `message/send` reply, which
+    /// an agent that does not stream sends instead, is capped at 16 MiB too.
     pub async fn stream(
         &self,
         text: &str,
@@ -228,9 +241,12 @@ impl RemoteAgent {
                     .await?
                     .map(|event| event.map_err(RemoteError::from))
                     .boxed(),
-                Link::V03 { http, url, bearer } => {
-                    v03::stream(http, url, bearer.as_deref(), &message).await?
-                }
+                Link::V03 {
+                    http,
+                    url,
+                    bearer,
+                    extensions,
+                } => v03::stream(http, url, bearer.as_deref(), extensions, &message).await?,
             })
         };
         let timeout = self.timeout;
@@ -303,6 +319,24 @@ impl RemoteAgentBuilder {
         self
     }
 
+    /// Activate the extension `uri` on every call. Repeat it for more.
+    ///
+    /// A URI already added is ignored, so each one is sent once. The order of
+    /// the first additions is kept.
+    ///
+    /// A v1.0 agent gets the `A2A-Extensions` header and a v0.3 agent the
+    /// `X-A2A-Extensions` header, as the protocol version it declares
+    /// requires. An agent that marks the extension `required` refuses calls
+    /// without it. The card is fetched without it.
+    #[must_use]
+    pub fn extension(mut self, uri: impl Into<String>) -> Self {
+        let uri = uri.into();
+        if !self.extensions.contains(&uri) {
+            self.extensions.push(uri);
+        }
+        self
+    }
+
     /// How long the agent may stay silent; see [`DEFAULT_TIMEOUT`].
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -322,16 +356,15 @@ impl RemoteAgentBuilder {
             self.base_url.trim_end_matches('/'),
             a2a_server::WELL_KNOWN_AGENT_CARD_PATH
         );
-        let card: Value = tokio::time::timeout(self.timeout, async {
-            http.get(&card_url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await
+        let body = tokio::time::timeout(self.timeout, async {
+            let response = http.get(&card_url).send().await?.error_for_status()?;
+            read_capped(response, MAX_CARD_BYTES).await
         })
         .await
-        .map_err(|_| RemoteError::Timeout(self.timeout))??;
+        .map_err(|_| RemoteError::Timeout(self.timeout))??
+        .ok_or_else(|| RemoteError::Card(format!("larger than {MAX_CARD_BYTES} bytes")))?;
+        let card: Value = serde_json::from_slice(&body)
+            .map_err(|e| RemoteError::Card(format!("not JSON: {e}")))?;
 
         if card.get("supportedInterfaces").is_some() {
             let card: AgentCard = serde_json::from_value(card)
@@ -339,6 +372,14 @@ impl RemoteAgentBuilder {
             let mut factory = A2AClientFactory::builder();
             if let Some(token) = &self.bearer {
                 factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token)));
+            }
+            if !self.extensions.is_empty() {
+                // One header value, comma-separated, on every call.
+                let uris = self.extensions.join(", ");
+                factory = factory.with_interceptor(Arc::new(AuthInterceptor::custom(
+                    a2a::SVC_PARAM_EXTENSIONS,
+                    uris,
+                )));
             }
             #[cfg(feature = "otel")]
             {
@@ -363,6 +404,7 @@ impl RemoteAgentBuilder {
                 http,
                 url,
                 bearer: self.bearer,
+                extensions: self.extensions,
             },
             timeout: self.timeout,
         })
@@ -647,6 +689,23 @@ fn describe_file(file: &RemoteFile, images: &mut Vec<ToolResultContent>) -> Valu
         }
     }
     Value::Object(described)
+}
+
+/// The body of a response, read chunk by chunk; `None` once it passes
+/// `limit` bytes, so a long body is never held whole.
+pub(crate) async fn read_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    let mut body = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        body.extend_from_slice(&chunk?);
+        if body.len() > limit {
+            return Ok(None);
+        }
+    }
+    Ok(Some(body))
 }
 
 /// A v0.3 card read as a v1.0 one, for [`RemoteAgent::card`]: one JSON-RPC

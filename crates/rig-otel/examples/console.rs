@@ -1,11 +1,21 @@
 //! The README flow end to end: telemetry set up, a conversation with a
 //! session, and a trace that crosses a call to another process.
 //!
-//! The model is scripted, so no API key is needed: `MockCompletionModel` from
-//! `rig_core::test_utils` is a test mock. Replace `scripted_agent` with your
-//! real model to trace real calls. The "other process" is a second agent in
-//! this one, reached through HTTP headers, so the trace crosses the same
-//! boundary a real call would.
+//! The model is scripted by default, so no API key is needed: `MockCompletionModel`
+//! from `rig_core::test_utils` is a test mock. The "other process" is a second
+//! agent in this one, reached through HTTP headers, so the trace crosses the
+//! same boundary a real call would.
+//!
+//! A live model traces real calls. With `RIG_MODEL` (or `OPENROUTER_MODEL`) set:
+//!
+//! - `RIG_MODEL=opencode-go/<model>` runs on OpenCode Go, with the key in
+//!   `OPENCODE_GO_API_KEY`.
+//! - `RIG_MODEL=<id>` runs on OpenRouter, with the key in `OPENROUTER_API_KEY`.
+//!
+//! ```sh
+//! RIG_MODEL=opencode-go/glm-5.3 OPENCODE_GO_API_KEY=... cargo run -p rig-otel --example console
+//! ```
+//!
 //!
 //! Two modes, chosen by `OTEL_EXPORTER_OTLP_ENDPOINT`:
 //!
@@ -30,6 +40,9 @@ use opentelemetry::Value;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SpanData};
 use rig_agent::AgentBuilder;
+use rig_core::DynModel;
+use rig_core::operation::Completion;
+use rig_core::providers::{opencode, openrouter};
 use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use rig_otel::{SESSION_ID, Telemetry};
 use tracing::Instrument;
@@ -37,10 +50,25 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 const SESSION: &str = "demo-session-1";
 
-/// An agent whose model answers `reply` and nothing else.
-fn scripted_agent(reply: &str) -> rig_agent::Agent {
-    let model = MockCompletionModel::from_turns([MockTurn::text(reply)]);
-    AgentBuilder::new(model).name("assistant").build()
+/// A live model from `RIG_MODEL` (or `OPENROUTER_MODEL`), or `None` when neither is set.
+fn live_model() -> Result<Option<DynModel<Completion>>, Box<dyn std::error::Error>> {
+    let Ok(id) = std::env::var("RIG_MODEL").or_else(|_| std::env::var("OPENROUTER_MODEL")) else {
+        return Ok(None);
+    };
+    if let Some(model) = id.strip_prefix("opencode-go/") {
+        let key = std::env::var("OPENCODE_GO_API_KEY")?;
+        return Ok(Some(opencode::go_new(key).completion(model).into()));
+    }
+    Ok(Some(openrouter::from_env()?.chat(&id).into()))
+}
+
+/// An agent on the live model when one is set; otherwise its model answers `reply` and nothing else.
+fn make_agent(reply: &str) -> Result<rig_agent::Agent, Box<dyn std::error::Error>> {
+    let model: DynModel<Completion> = match live_model()? {
+        Some(model) => model,
+        None => MockCompletionModel::from_turns([MockTurn::text(reply)]).into(),
+    };
+    Ok(AgentBuilder::new(model).name("assistant").build())
 }
 
 /// One prompt, run inside `span` so it and its children carry the span's context.
@@ -77,9 +105,9 @@ async fn run(otlp: bool) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // 2. A conversation: its span and everything under it carry session.id.
-    let conversation = tracing::info_span!("conversation");
+    let conversation = rig_otel::agent_span("assistant");
     rig_otel::set_session(&conversation, SESSION, None)?;
-    let agent = scripted_agent("Hello from the scripted model.");
+    let agent = make_agent("Hello from the scripted model.")?;
     let answer = ask(&agent, "Say hello.", conversation.clone()).await?;
     println!("caller: {answer}");
 
@@ -93,7 +121,7 @@ async fn run(otlp: bool) -> Result<(), Box<dyn std::error::Error>> {
     drop(conversation);
     let handler = tracing::info_span!("handle request");
     handler.set_parent(rig_otel::extract(&headers))?;
-    let other = scripted_agent("Hello back from the other service.");
+    let other = make_agent("Hello back from the other service.")?;
     let reply = ask(&other, "Say hello back.", handler.clone()).await?;
     drop(handler);
     println!("callee: {reply}");

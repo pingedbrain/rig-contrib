@@ -1,7 +1,36 @@
 # Changelog
 
-## Unreleased
+## 0.47.10 (2026-12-01)
 
+- No changes; released with the other crates.
+
+## 0.47.9 (2026-12-01)
+
+- No changes; released with the other crates.
+
+## 0.47.8 (2026-11-30)
+
+- Docs: the first example lists its dependencies (`rig-otel`, `tracing`, `tracing-opentelemetry`, `http`).
+
+## 0.47.7 (2026-11-29)
+
+- No changes; released with the other crates.
+
+## 0.47.6 (2026-11-28)
+
+- Example `console`: `RIG_MODEL=opencode-go/<model>` (key in `OPENCODE_GO_API_KEY`) or `RIG_MODEL=<id>` (OpenRouter) runs it on a live model. Unset, it stays scripted and needs no key. The dev-dependency on rig-core enables `reqwest` and `rustls`; the library is unchanged.
+- Fix: `gen_ai.client.token.usage` counted a run's tokens twice when the app did not wrap the run in `agent_span()`. Rig's own `invoke_agent` span carries the run's totals, and those were recorded next to the chat spans' (a run with 80 input tokens showed 160). Token usage is now recorded from model-call spans only. Totals without `agent_span` were doubled before: dashboards that summed the metric will now show the correct, halved totals. Runs with `agent_span` are unchanged.
+- `rig.token.usage` records cached input, cache creation and reasoning tokens from `chat` spans, by `rig.token.type` (`cache_read`, `cache_creation`, `reasoning`). The spec revision checked ([gen-ai-token-metrics.md](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md), `main`, 2026-11-28) has no `gen_ai.token.type` value for them, so they stay out of `gen_ai.client.token.usage`, which is unchanged.
+
+## 0.47.5 (2026-11-28)
+
+- No changes; released with the other crates.
+
+## 0.47.4 (2026-11-27)
+
+- `agent_span(name)`: the outer span of an agent run, named `invoke_agent <name>` with `gen_ai.operation.name` `invoke_agent` and `gen_ai.agent.name`. Rig adopts an enabled outer span as the run's span, so a bare `conversation` span exported no `invoke_agent` span. The README and the `console` example use it now, with `set_session`.
+- An `OTEL_EXPORTER_OTLP_ENDPOINT` (or traces or metrics endpoint) value that is not an `http` or `https` URL with a host is reported as a warning at setup, naming the variable and the value. Setup still succeeds, as before.
+- Failed exports are logged as warnings naming the signal and the endpoint, at most once a minute per exporter, with a count of the failures skipped. They reach stderr with `RUST_LOG` set. The README has a "No traces showing up?" list.
 - The CloudWatch exporters (`aws_cloudwatch`) time out: 10 s per request by default, set by `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` or `OTEL_EXPORTER_OTLP_TIMEOUT` (milliseconds; zero is ignored), with a 5 s connect timeout. A hung endpoint no longer stalls the batch exporter or shutdown. If the HTTP client cannot be built, the cause is logged and `AwsError` reports the unit variant `HttpClient`.
 - README snippets are compile-checked as doctests; the conversation example awaits the prompt inside an async block before `.instrument(span)`.
 - New metrics read from the same spans: `rig.tool.call_count`, `rig.tool.success_count`, `rig.tool.error_count` and `rig.tool.duration` (from `execute_tool` spans), and `rig.model.request_count` and `rig.model.request_duration` (from `chat` spans, one per model request attempt). The existing GenAI metrics are unchanged. See the README's metrics table.

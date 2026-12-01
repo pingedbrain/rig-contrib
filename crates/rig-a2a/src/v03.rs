@@ -23,8 +23,9 @@ use a2a::{
     TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::{DefaultRequestHandler, RequestHandler, ServiceParams};
-use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -33,6 +34,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+
+use crate::client::read_capped;
+use crate::server::{EXTENSIONS_HEADER, V03_EXTENSIONS_HEADER, activated_extensions};
 use serde_json::{Value, json};
 
 /// Where the v0.3 surface is mounted under the server's base URL.
@@ -44,9 +48,40 @@ const METHOD_NOT_FOUND: i32 = -32601;
 // ---------------------------------------------------------------- serving --
 
 /// The v0.3 JSON-RPC endpoint, at `/` relative to where it is nested. The
-/// v0.3 card is routed by the server, outside the auth guard.
-pub(crate) fn router(handler: Arc<DefaultRequestHandler>) -> Router {
-    Router::new().route("/", post(rpc)).with_state(handler)
+/// v0.3 card is routed by the server, outside the auth guard. `declared` is
+/// the URIs of the extensions the card declares.
+pub(crate) fn router(handler: Arc<DefaultRequestHandler>, declared: Arc<[String]>) -> Router {
+    Router::new()
+        .route("/", post(rpc))
+        .with_state(handler)
+        .layer(middleware::from_fn_with_state(declared, extensions))
+}
+
+/// Reads activation from the v0.3 `X-A2A-Extensions` header and echoes the
+/// activated declared extensions in that header. The shared handler checks
+/// activation only in the v1.0 header, so the v0.3 values are copied into it.
+async fn extensions(
+    State(declared): State<Arc<[String]>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let activated = activated_extensions(request.headers(), &V03_EXTENSIONS_HEADER, &declared);
+    let copies: Vec<HeaderValue> = request
+        .headers()
+        .get_all(V03_EXTENSIONS_HEADER)
+        .iter()
+        .cloned()
+        .collect();
+    for value in copies {
+        request.headers_mut().append(EXTENSIONS_HEADER, value);
+    }
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&activated.join(", "))
+        && !activated.is_empty()
+    {
+        response.headers_mut().insert(V03_EXTENSIONS_HEADER, value);
+    }
+    response
 }
 
 /// The v0.3 agent card for a v1.0 one, served at `url`.
@@ -64,7 +99,7 @@ pub(crate) fn card(card: &AgentCard, url: &str, bearer: bool) -> Value {
             })
         })
         .collect();
-    let v03 = json!({
+    let mut v03 = json!({
         "name": card.name,
         "description": card.description,
         "url": url,
@@ -79,6 +114,20 @@ pub(crate) fn card(card: &AgentCard, url: &str, bearer: bool) -> Value {
         "defaultOutputModes": card.default_output_modes,
         "skills": skills,
     });
+    // The v0.3 card lists extensions in the same shape as v1.0 (uri, description,
+    // required, params), under `capabilities`.
+    let extensions = card
+        .capabilities
+        .extensions
+        .as_deref()
+        .filter(|extensions| !extensions.is_empty())
+        .and_then(|extensions| serde_json::to_value(extensions).ok());
+    if let (Some(capabilities), Some(extensions)) = (
+        v03.get_mut("capabilities").and_then(Value::as_object_mut),
+        extensions,
+    ) {
+        capabilities.insert("extensions".to_owned(), extensions);
+    }
     with_present(
         v03,
         [
@@ -432,13 +481,20 @@ pub(crate) async fn send(
     http: &reqwest::Client,
     url: &str,
     bearer: Option<&str>,
+    extensions: &[String],
     message: &Message,
 ) -> Result<StreamResponse, crate::RemoteError> {
     let params = json!({"message": message_json(message), "configuration": {"blocking": true}});
-    let frame: Value = call(http, url, bearer, "message/send", params)
-        .await?
-        .json()
-        .await?;
+    let response = call(http, url, bearer, extensions, "message/send", params).await?;
+    let Some(body) = read_capped(response, MAX_REPLY_BYTES).await? else {
+        return Err(A2AError::new(
+            INVALID_PARAMS,
+            format!("reply longer than {MAX_REPLY_BYTES} bytes"),
+        )
+        .into());
+    };
+    let frame: Value = serde_json::from_slice(&body)
+        .map_err(|e| A2AError::new(INVALID_PARAMS, format!("bad reply: {e}")))?;
     Ok(response_from_frame(&frame)?)
 }
 
@@ -448,33 +504,104 @@ pub(crate) async fn stream(
     http: &reqwest::Client,
     url: &str,
     bearer: Option<&str>,
+    extensions: &[String],
     message: &Message,
 ) -> Result<BoxStream<'static, Result<StreamResponse, crate::RemoteError>>, crate::RemoteError> {
     let params = json!({"message": message_json(message)});
-    let response = call(http, url, bearer, "message/stream", params).await?;
+    let response = call(http, url, bearer, extensions, "message/stream", params).await?;
+    let events = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !events {
+        // A refusal, such as a missing required extension, comes back as one
+        // JSON-RPC error, not as events. Surface it rather than an empty stream.
+        let Some(body) = read_capped(response, MAX_REPLY_BYTES).await? else {
+            return Err(A2AError::new(
+                INVALID_PARAMS,
+                format!("reply longer than {MAX_REPLY_BYTES} bytes"),
+            )
+            .into());
+        };
+        let frame: Value = serde_json::from_slice(&body)
+            .map_err(|e| A2AError::new(INVALID_PARAMS, format!("bad reply: {e}")))?;
+        let event = response_from_frame(&frame)?;
+        return Ok(
+            futures::stream::once(std::future::ready(Ok::<_, crate::RemoteError>(event))).boxed(),
+        );
+    }
     Ok(async_stream::try_stream! {
         let mut bytes = response.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::new();
+        let mut framer = SseFramer::default();
         while let Some(chunk) = bytes.next().await {
-            // JSON escapes carriage returns, so dropping them normalizes CRLF framing.
-            buffer.extend(chunk?.iter().filter(|&&byte| byte != b'\r'));
-            while let Some(end) = buffer.windows(2).position(|pair| pair == b"\n\n") {
-                let block: Vec<u8> = buffer.drain(..end + 2).collect();
-                if let Some(data) = sse_data(&block) {
-                    let frame: Value = serde_json::from_str(&data)
-                        .map_err(|e| A2AError::new(INVALID_PARAMS, format!("bad SSE frame: {e}")))?;
-                    yield response_from_frame(&frame)?;
-                }
+            for data in framer.push(&chunk?)? {
+                let frame: Value = serde_json::from_str(&data)
+                    .map_err(|e| A2AError::new(INVALID_PARAMS, format!("bad SSE frame: {e}")))?;
+                yield response_from_frame(&frame)?;
             }
         }
     }
     .boxed())
 }
 
+/// Largest reply a v0.3 agent may send to `message/send`.
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest event a v0.3 agent may send before its blank line. A longer one
+/// ends the stream with an error instead of growing the buffer.
+const MAX_PENDING_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Cuts a server-sent event stream into the data payloads of its events.
+#[derive(Default)]
+struct SseFramer {
+    /// Bytes after the last complete event, without carriage returns.
+    pending: Vec<u8>,
+    /// How much of `pending` has already been searched for a blank line.
+    scanned: usize,
+}
+
+impl SseFramer {
+    /// Add one chunk of the stream; the data of each event it completes.
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, A2AError> {
+        // JSON escapes carriage returns, so dropping them normalizes CRLF framing.
+        self.pending
+            .extend(chunk.iter().filter(|&&byte| byte != b'\r'));
+        let mut events = Vec::new();
+        loop {
+            let from = self.scanned;
+            let blank = self
+                .pending
+                .get(from..)
+                .and_then(|tail| tail.windows(2).position(|pair| pair == b"\n\n"));
+            match blank {
+                Some(at) => {
+                    let block: Vec<u8> = self.pending.drain(..from + at + 2).collect();
+                    self.scanned = 0;
+                    events.extend(sse_data(&block));
+                }
+                None => {
+                    // The last byte may be the first half of a blank line.
+                    self.scanned = self.pending.len().saturating_sub(1);
+                    break;
+                }
+            }
+        }
+        if self.pending.len() > MAX_PENDING_EVENT_BYTES {
+            return Err(A2AError::new(
+                INVALID_PARAMS,
+                format!("SSE event longer than {MAX_PENDING_EVENT_BYTES} bytes"),
+            ));
+        }
+        Ok(events)
+    }
+}
+
 async fn call(
     http: &reqwest::Client,
     url: &str,
     bearer: Option<&str>,
+    extensions: &[String],
     method: &str,
     params: Value,
 ) -> Result<reqwest::Response, crate::RemoteError> {
@@ -482,6 +609,9 @@ async fn call(
     let mut request = http.post(url).json(&body);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
+    }
+    if !extensions.is_empty() {
+        request = request.header(V03_EXTENSIONS_HEADER, extensions.join(", "));
     }
     #[cfg(feature = "otel")]
     {
@@ -505,8 +635,13 @@ fn sse_data(block: &[u8]) -> Option<String> {
 
 fn response_from_frame(frame: &Value) -> Result<StreamResponse, A2AError> {
     if let Some(error) = frame.get("error") {
+        // A code outside i32 from a remote agent falls back to the generic internal error.
+        let code = error["code"]
+            .as_i64()
+            .and_then(|code| i32::try_from(code).ok())
+            .unwrap_or(-32603);
         return Err(A2AError::new(
-            error["code"].as_i64().unwrap_or(-32603) as i32,
+            code,
             error["message"].as_str().unwrap_or("unknown error"),
         ));
     }
