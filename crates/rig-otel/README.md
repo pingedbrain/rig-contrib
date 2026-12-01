@@ -96,11 +96,13 @@ subscriber to install yourself.
 
 ## Metrics
 
+The rows for the GenAI names are the legacy ones, which Rig emits by default. To record the current semantic conventions' names instead, or both, see [Metric names and migration](#metric-names-and-migration).
+
 | Name | Unit | Attributes | Source | Closest Strands name |
 |------|------|------------|--------|----------------------|
-| `gen_ai.client.operation.duration` | `s` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.tool.name`, `error.type` | Every GenAI span (`chat`, `execute_tool`, `invoke_agent`), duration of the span. OpenTelemetry GenAI semconv. | none |
-| `gen_ai.client.token.usage` | `{token}` | the same, plus `gen_ai.token.type` (`input` or `output`) | Token usage recorded on a model-call span (`chat`, `embeddings` and the other modality operations). Not on `invoke_agent` or `execute_tool`: their totals repeat the model calls'. OpenTelemetry GenAI semconv. | none |
-| `rig.token.usage` | `{token}` | the same, plus `rig.token.type` (`cache_read`, `cache_creation` or `reasoning`) | Cached input and reasoning tokens reported on a `chat` span. The spec revision checked ([gen-ai-token-metrics.md](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md), `main`, 2026-11-28) has no `gen_ai.token.type` value for them. They are subsets of the input and output counts (cached input is part of input, reasoning is part of output), so do not add them to `gen_ai.client.token.usage`. Not recorded when the provider reports none. | none |
+| `gen_ai.client.operation.duration` (legacy, deprecated: [see below](#metric-names-and-migration)) | `s` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.tool.name`, `error.type` | Every GenAI span (`chat`, `execute_tool`, `invoke_agent`), duration of the span. OpenTelemetry GenAI semconv. | none |
+| `gen_ai.client.token.usage` (legacy, deprecated: [see below](#metric-names-and-migration)) | `{token}` | the same, plus `gen_ai.token.type` (`input` or `output`) | Token usage recorded on a model-call span (`chat`, `embeddings` and the other modality operations). Not on `invoke_agent` or `execute_tool`: their totals repeat the model calls'. OpenTelemetry GenAI semconv. | none |
+| `rig.token.usage` (deprecated in 0.48, removed in 0.49, together with the legacy names; see [below](#metric-names-and-migration)) | `{token}` | the same, plus `rig.token.type` (`cache_read`, `cache_creation` or `reasoning`) | Cached input and reasoning tokens reported on a `chat` span. The spec revision checked ([gen-ai-token-metrics.md](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md), `main`, 2026-11-28) has no `gen_ai.token.type` value for them. They are subsets of the input and output counts (cached input is part of input, reasoning is part of output), so do not add them to `gen_ai.client.token.usage`. Not recorded when the provider reports none. | none |
 | `rig.tool.call_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name` | One per `execute_tool` span, so denied and skipped calls count too. | `strands.tool.call_count` |
 | `rig.tool.success_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name` | `execute_tool` spans with `gen_ai.tool.call.outcome` `success`. | `strands.tool.success_count` |
 | `rig.tool.error_count` | `{call}` | `gen_ai.agent.name`, `gen_ai.tool.name`, `error.type` | `execute_tool` spans with outcome `error`. `error.type` is `gen_ai.tool.error.type`. | `strands.tool.error_count` |
@@ -118,6 +120,56 @@ cycle also covers the tool calls that run after its model call, so the Strands c
 count and duration differ from these. The agent name is the span's own
 `gen_ai.agent.name`, or the nearest enclosing one. Attributes stay low cardinality: no
 session, message or call ids.
+
+## Metric names and migration
+
+The OpenTelemetry GenAI semantic conventions renamed the GenAI duration and token metrics. Rig 0.47.x still emits the legacy names by default, so nothing changes until you opt in. Rig 0.48 makes the current names the default.
+
+Choose the names with the `OTEL_SEMCONV_STABILITY_OPT_IN` variable, or with `TelemetryBuilder::metrics_semconv`, which wins over the variable. If the variable lists both `gen_ai_latest_experimental` and `gen_ai_latest_experimental/dup`, the duplicate mode wins.
+
+| `OTEL_SEMCONV_STABILITY_OPT_IN` | `metrics_semconv` | GenAI names recorded |
+|---|---|---|
+| unset, or no `gen_ai` entry | `GenAiSemconv::Legacy` | legacy only (the default) |
+| `gen_ai_latest_experimental` | `GenAiSemconv::Latest` | current only, plus the generic `gen_ai.client.operation.duration` for operations with no dedicated name (see below) |
+| `gen_ai_latest_experimental/dup` | `GenAiSemconv::Duplicate` | legacy and current, to move dashboards without a gap |
+
+The variable is a comma-separated list. Unknown entries are ignored. `rig.*` metrics are the same in every mode.
+
+Old to new, for the GenAI metrics:
+
+| Legacy name (`gen_ai.client.*`) | Operations | Current name |
+|---|---|---|
+| `operation.duration` | `chat`, `text_completion`, `generate_content` | `gen_ai.client.inference.duration` |
+| `operation.duration` | `embeddings` | `gen_ai.client.embeddings.duration` |
+| `operation.duration` | `invoke_agent` | `gen_ai.invoke_agent.duration` (one point per run) |
+| `operation.duration` | `execute_tool` | `gen_ai.execute_tool.duration` (one point per tool call) |
+| `operation.duration` | `retrieval` | none recorded. The semantic conventions give retrieval its own metric, `gen_ai.retrieval.duration`, which Rig does not emit yet |
+| `operation.duration` | `rerank`, `transcription`, `image_generation`, `audio_generation` | `gen_ai.client.operation.duration` stays, as the semantic conventions keep it for operations with no dedicated metric. `Latest` records it with the current buckets; `Duplicate` records it with the legacy buckets |
+| `token.usage`, `gen_ai.token.type` `input` | `chat`, `text_completion`, `generate_content` | `gen_ai.client.inference.operation.input_tokens` (per operation) and `gen_ai.client.inference.usage.input_tokens` (counter: use this for totals) |
+| `token.usage`, `gen_ai.token.type` `output` | `chat`, `text_completion`, `generate_content` | `gen_ai.client.inference.operation.output_tokens` and `gen_ai.client.inference.usage.output_tokens` |
+| `token.usage`, `gen_ai.token.type` `input` | `embeddings` | `gen_ai.client.embeddings.operation.input_tokens` |
+| `token.usage`, `gen_ai.token.type` `output` | `embeddings` | removed |
+| `token.usage` | `rerank`, `transcription`, `image_generation`, `audio_generation` | removed: the semconv has no name for them yet |
+| `rig.token.usage`, `rig.token.type` `cache_read` | `chat` | `gen_ai.client.inference.usage.cache_read.input_tokens` |
+| `rig.token.usage`, `rig.token.type` `cache_creation` | `chat` | `gen_ai.client.inference.usage.cache_write.input_tokens` |
+| `rig.token.usage`, `rig.token.type` `reasoning` | `chat` | `gen_ai.client.inference.usage.reasoning.output_tokens` |
+
+Other changes in the current names:
+
+- The attribute `gen_ai.token.type` is gone. The usage counters carry `gen_ai.token.modality`, set to `unknown`, because Rig does not know the modality of the tokens. The reasoning counter has none.
+- The cache and reasoning counters are subsets of the input and output counters. Do not add them to the totals.
+- The usage counters record positive counts only. The per-operation token histograms record `0` when the provider reported no usage, failed calls included, as the semconv asks.
+- The current duration names use the semconv's buckets: `0.01` to `60` seconds for the inference, embeddings and generic durations, and `0.1` to `86400` seconds for `gen_ai.invoke_agent.duration`. Quantiles move, so re-baseline alerts.
+- `rig.token.usage` is unchanged in 0.47.x and in every mode. Its three replacements are the cache and reasoning counters above.
+- The `gen_ai.client.inference.usage.*` names, the `gen_ai.token.modality` attribute and the `gen_ai.execute_tool.duration` attributes were checked against the OpenTelemetry GenAI semantic conventions (open-telemetry/semantic-conventions-genai, commit 81b5d438, 2026-11-25; metric docs in `docs/gen-ai/gen-ai-metrics.md`, `gen-ai-token-metrics.md`, `execute-tool.md`). The usage counters require `gen_ai.operation.name`, `gen_ai.provider.name` and `gen_ai.token.modality`, which Rig sets. The execute-tool duration requires `gen_ai.tool.name` and does not list `gen_ai.operation.name`, so it has none.
+
+Timeline:
+
+- 0.47.x: the current names are opt-in, by the variable or the builder option. The default is unchanged.
+- 0.48: the current names become the default. The legacy names, and `rig.token.usage`, are deprecated; the legacy names stay available on request, through `GenAiSemconv::Legacy` and the variable, for one release.
+- 0.49: the legacy names and `rig.token.usage` are removed.
+
+Deprecation: the legacy GenAI names, and `rig.token.usage`, are deprecated in favour of the current ones in 0.48. The default still records them in 0.47.x, so this is a notice, not a warning in your build.
 
 ## AWS Bedrock AgentCore
 
