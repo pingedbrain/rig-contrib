@@ -25,14 +25,15 @@ set -a; . /path/to/rig/.env; set +a
 RIG_MODEL=opencode-go/glm-5.3 cargo run -p full-stack-example
 ```
 
-The run prints the customer's answer, the span counts, and the Markdown report. It writes
+The run prints the customer's answer, the span counts (or "spans sent" with OTLP set), and
+the Markdown report. It writes
 `target/full-stack/junit.xml` and `target/full-stack/report.md`, relative to the directory
 cargo runs in. It exits with 1 when an evaluator misses its threshold.
 
 To send spans to a collector, set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example
 `http://127.0.0.1:4318`). Without it, spans stay in memory and the run prints their counts.
 
-The example builds in CI (`cargo build --workspace --examples`, `cargo clippy`), but it does
+The example builds in CI (`cargo build --workspace --examples --all-features`, `cargo clippy`), but it does
 not run there: it needs a live model.
 
 ## The crates

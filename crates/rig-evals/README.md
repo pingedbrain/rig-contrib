@@ -179,9 +179,8 @@ jobs:
     permissions:
       contents: read
       checks: write # the test report
-      pull-requests: write # the test report comment on a pull request
     env:
-      RIG_MODEL: opencode-go/glm-5.3 # or your own model id
+      RIG_MODEL: opencode-go/glm-5.3 # another provider needs its own key below
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
     steps:
       - uses: actions/checkout@v4
@@ -192,7 +191,7 @@ jobs:
         run: cargo run -p my-evals
       - name: Publish JUnit as a test report
         if: always()
-        uses: dorny/test-reporter@v2
+        uses: dorny/test-reporter@v3
         with:
           name: evals
           path: target/evals/junit.xml
@@ -203,8 +202,9 @@ jobs:
 ```
 
 `if: always()` keeps the reports coming when the run fails, which is when they matter most.
-The `dorny/test-reporter` action is pinned to its `v2` tag. Pin it to a full commit SHA
-if your policy asks for that.
+The `dorny/test-reporter` action is pinned to its `v3` tag. Pin it to a full commit SHA
+if your policy asks for that. It needs `checks: write`, which a pull request from a fork
+does not get; the job summary still works there.
 
 ## Compare two runs
 

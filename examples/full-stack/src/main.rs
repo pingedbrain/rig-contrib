@@ -170,6 +170,9 @@ fn model_from_env() -> Result<DynModel<Completion>> {
         .or_else(|_| env::var("OPENROUTER_MODEL"))
         .context("set RIG_MODEL (or OPENROUTER_MODEL); see the header of examples/full-stack")?;
     if let Some(model) = id.strip_prefix("opencode-go/") {
+        if model.is_empty() {
+            bail!("RIG_MODEL is opencode-go/ with no model name");
+        }
         let key = env::var("OPENCODE_GO_API_KEY").context("OPENCODE_GO_API_KEY is not set")?;
         return Ok(opencode::go_new(key).completion(model).into());
     }
