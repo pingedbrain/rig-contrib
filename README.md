@@ -14,6 +14,8 @@ works with Rig 0.47.
 
 - **[`rig-a2a`](crates/rig-a2a)**: Serve a Rig agent over the A2A protocol (v1.0, and v0.3 for Strands Agents), and call remote A2A agents as Rig tools.  
   [crates.io](https://crates.io/crates/rig-a2a) · [docs](https://docs.rs/rig-a2a)
+- **[`rig-ag-ui`](crates/rig-ag-ui)**: Serve a Rig agent over the AG-UI protocol (v1.0), for CopilotKit and other AG-UI clients, with frontend tools.  
+  [crates.io](https://crates.io/crates/rig-ag-ui) · [docs](https://docs.rs/rig-ag-ui)
 - **[`rig-mcp-server`](crates/rig-mcp-server)**: Serve Rig agents and tools over the Model Context Protocol, over stdio or Streamable HTTP.  
   [crates.io](https://crates.io/crates/rig-mcp-server) · [docs](https://docs.rs/rig-mcp-server)
 - **[`rig-multiagent`](crates/rig-multiagent)**: Swarms of agents that hand work to each other, and graphs of agents and functions; streamed, with a person in the loop, resumable from checkpoints.  

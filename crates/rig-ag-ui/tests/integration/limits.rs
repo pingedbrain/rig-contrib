@@ -1,0 +1,117 @@
+//! Limits: body size, concurrent runs, and the run's time limit.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use anyhow::ensure;
+use rig_ag_ui::AgUiServer;
+use rig_agent::{Agent, AgentBuilder};
+use rig_core::message::ToolName;
+use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
+use rig_core::wasm_compat::WasmBoxedFuture;
+use serde_json::{Value, json};
+
+use crate::{kinds, post, run_input, spawn, sse_events};
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_413() -> anyhow::Result<()> {
+    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns(Vec::<
+        Vec<MockStreamEvent>,
+    >::new()))
+    .name("Helper")
+    .build();
+    let url = spawn(AgUiServer::new(agent).max_request_bytes(64)).await?;
+    let big = "x".repeat(500);
+    let body = run_input("run-1", json!([{"role": "user", "content": big}]));
+    let response = post(&url, &body, None).await?;
+    ensure!(response.status() == 413, "got {}", response.status());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_over_the_concurrency_limit_is_503_with_retry_after() -> anyhow::Result<()> {
+    // The factory is called once at construction with no tools, then once per
+    // run. The per-run call blocks briefly, so the first run holds its slot.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::text("hi"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let server = AgUiServer::from_factory(move |_tools| -> Agent {
+        if counter.fetch_add(1, Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        AgentBuilder::new(model.clone()).name("Helper").build()
+    })
+    .max_concurrent_runs(1);
+    let url = spawn(server).await?;
+
+    let body = run_input("run-1", json!([{"role": "user", "content": "hi"}]));
+    // The first run is sent in the background: its slot is held while the
+    // factory sleeps, so the second run must find the limit reached.
+    let first_url = url.clone();
+    let first = tokio::spawn(async move {
+        let response = post(&first_url, &body, None).await?;
+        anyhow::Ok(response.status().as_u16())
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let second = post(
+        &url,
+        &run_input("run-2", json!([{"role": "user", "content": "hi"}])),
+        None,
+    )
+    .await?;
+    ensure!(second.status() == 503, "got {}", second.status());
+    ensure!(second.headers()["retry-after"] == "1", "Retry-After: 1");
+    ensure!(first.await?? == 200, "the first run was served");
+    Ok(())
+}
+
+/// A backend tool that takes longer than the run is allowed.
+fn slow(_arguments: Value) -> WasmBoxedFuture<'static, Result<ToolOutput, ToolExecutionError>> {
+    Box::pin(async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Ok(ToolOutput::text("late"))
+    })
+}
+
+#[tokio::test]
+async fn a_run_past_its_time_limit_finishes_as_cancelled() -> anyhow::Result<()> {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::text("Looking."),
+        MockStreamEvent::tool_call("c1", "slow", json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let tool = DynamicTool::new(
+        ToolName::new("slow").expect("a name"),
+        "Takes too long",
+        json!({"type": "object"}),
+        slow,
+    );
+    let agent = AgentBuilder::new(model)
+        .name("Helper")
+        .dynamic_tool(tool)
+        .default_max_turns(4)
+        .build();
+    let url = spawn(AgUiServer::new(agent).max_run_duration(Duration::from_millis(300))).await?;
+
+    let body = run_input("run-1", json!([{"role": "user", "content": "go"}]));
+    let response = post(&url, &body, None).await?;
+    ensure!(response.status() == 200, "the run started");
+    let events = sse_events(&response.text().await?)?;
+    let last = events.last().expect("a terminal event");
+    ensure!(last["type"] == "RUN_FINISHED", "{events:?}");
+    ensure!(
+        last["outcome"] == json!({"type": "cancelled"}),
+        "{events:?}"
+    );
+    ensure!(
+        kinds(&events).contains(&"TEXT_MESSAGE_END"),
+        "the open text message is closed: {events:?}"
+    );
+    Ok(())
+}

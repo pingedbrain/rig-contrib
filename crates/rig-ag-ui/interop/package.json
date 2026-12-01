@@ -1,0 +1,13 @@
+{
+  "name": "rig-ag-ui-interop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Interoperability check: the official AG-UI TypeScript client against rig-ag-ui.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@ag-ui/client": "1.0.5"
+  }
+}

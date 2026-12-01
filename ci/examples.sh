@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 while IFS= read -r line; do
   name=${line%%=*}
   case $name in
-    *_API_KEY | *_KEY | RIG_MODEL | OPENROUTER_MODEL | MCP_TOKEN | A2A_TOKEN) unset "$name" ;;
+    *_API_KEY | *_KEY | RIG_MODEL | OPENROUTER_MODEL | MCP_TOKEN | A2A_TOKEN | AG_UI_TOKEN) unset "$name" ;;
   esac
 done < <(env)
 
@@ -81,6 +81,18 @@ wait_for http://127.0.0.1:3300/.well-known/agent-card.json
 expect_marker call "pong" timeout 60 "$BIN/call" http://127.0.0.1:3300 "Hi" --expect pong
 stop
 ok "a2a_echo_server answers pong"
+
+step "rig-ag-ui ag_ui_echo_server (one scripted run)"
+PORT=3401 serve ag_ui_echo "$BIN/ag_ui_echo_server"
+for _ in $(seq 1 30); do
+  grep -q "echo agent ready" "$WORK/ag_ui_echo.log" 2>/dev/null && break
+  sleep 1
+done
+expect_marker ag_ui_echo_run "pong" curl -fsS -N -m 30 http://127.0.0.1:3401/ \
+  -H 'content-type: application/json' -H 'accept: text/event-stream' \
+  -d '{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"ping"}]}'
+stop
+ok "ag_ui_echo_server answers pong"
 
 step "rig-evals evals"
 expect_marker evals "JUnit written to" timeout 300 "$BIN/evals"

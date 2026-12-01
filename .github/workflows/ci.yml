@@ -109,6 +109,27 @@ jobs:
         env:
           MCP_PY: .venv-mcp/bin/python
 
+  interop-ag-ui:
+    name: "rig-ag-ui interop (official AG-UI TypeScript client, HttpAgent)"
+    runs-on: ubuntu-latest
+    needs: rust
+    defaults:
+      run:
+        working-directory: crates/rig-ag-ui
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p rig-ag-ui --examples
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/rig-ag-ui/interop/package-lock.json
+      - run: npm ci
+        working-directory: crates/rig-ag-ui/interop
+      - run: interop/run.sh
+
   examples:
     name: keyless examples (run once, no model calls)
     runs-on: ubuntu-latest
