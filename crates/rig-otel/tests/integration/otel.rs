@@ -11,7 +11,7 @@ use rig_agent::AgentBuilder;
 use rig_core::completion::Usage;
 use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use rig_core::tool::{Tool, ToolContext};
-use rig_otel::{SCOPE, SESSION_ID, Telemetry};
+use rig_otel::{GenAiSemconv, SCOPE, SESSION_ID, Telemetry};
 use serde_json::{Value as Json, json};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -63,20 +63,43 @@ struct Captured {
     metrics: InMemoryMetricExporter,
 }
 
-/// Run `body` under telemetry exporting to memory, then flush.
+/// Run `body` under telemetry exporting to memory, then flush. The legacy GenAI
+/// names, pinned explicitly so the environment does not change the result.
 async fn capture<F: Future<Output = ()>>(body: impl FnOnce() -> F) -> Captured {
+    capture_inner(Some(GenAiSemconv::Legacy), body).await
+}
+
+/// [`capture`] with the GenAI metric names `semconv` selects.
+async fn capture_as<F: Future<Output = ()>>(
+    semconv: GenAiSemconv,
+    body: impl FnOnce() -> F,
+) -> Captured {
+    capture_inner(Some(semconv), body).await
+}
+
+/// [`capture`] with no explicit option: the environment variable decides.
+async fn capture_from_env<F: Future<Output = ()>>(body: impl FnOnce() -> F) -> Captured {
+    capture_inner(None, body).await
+}
+
+async fn capture_inner<F: Future<Output = ()>>(
+    semconv: Option<GenAiSemconv>,
+    body: impl FnOnce() -> F,
+) -> Captured {
     crate::pin_global_default();
     let spans = InMemorySpanExporter::default();
     let metrics = InMemoryMetricExporterBuilder::new()
         .with_temporality(Temporality::Cumulative)
         .build();
-    let (telemetry, subscriber) = Telemetry::builder()
+    let mut builder = Telemetry::builder()
         .service_name("rig-otel-test")
         .span_exporter(spans.clone())
         .metric_exporter(metrics.clone())
-        .logs(false)
-        .build()
-        .unwrap();
+        .logs(false);
+    if let Some(semconv) = semconv {
+        builder = builder.metrics_semconv(semconv);
+    }
+    let (telemetry, subscriber) = builder.build().unwrap();
     let guard = tracing::subscriber::set_default(subscriber);
     body().await;
     drop(guard);
@@ -716,4 +739,272 @@ async fn token_usage_with_an_agent_span_counts_each_model_call_once() {
     })
     .await;
     assert_token_usage_counts_model_calls_once(&captured);
+}
+
+fn metric_names(captured: &Captured) -> std::collections::BTreeSet<String> {
+    points(captured).into_iter().map(|p| p.name).collect()
+}
+
+/// The legacy name that exists only in the legacy shape. The generic
+/// `gen_ai.client.operation.duration` is shared with the current names, for
+/// operations with no dedicated one.
+const LEGACY_ONLY: [&str; 1] = ["gen_ai.client.token.usage"];
+
+/// The generic duration name, shared by both sets.
+const GENERIC_DURATION: &str = "gen_ai.client.operation.duration";
+
+const LATEST_GENAI: [&str; 10] = [
+    "gen_ai.client.inference.duration",
+    "gen_ai.client.embeddings.duration",
+    "gen_ai.execute_tool.duration",
+    "gen_ai.invoke_agent.duration",
+    "gen_ai.client.inference.operation.input_tokens",
+    "gen_ai.client.inference.operation.output_tokens",
+    "gen_ai.client.inference.usage.input_tokens",
+    "gen_ai.client.inference.usage.output_tokens",
+    "gen_ai.client.inference.usage.cache_read.input_tokens",
+    "gen_ai.client.inference.usage.cache_write.input_tokens",
+];
+
+/// The current names `run_agent` produces: no embeddings, no cache tokens.
+const LATEST_RUN: [&str; 7] = [
+    "gen_ai.client.inference.duration",
+    "gen_ai.execute_tool.duration",
+    "gen_ai.invoke_agent.duration",
+    "gen_ai.client.inference.operation.input_tokens",
+    "gen_ai.client.inference.operation.output_tokens",
+    "gen_ai.client.inference.usage.input_tokens",
+    "gen_ai.client.inference.usage.output_tokens",
+];
+
+#[tokio::test]
+async fn the_default_records_the_legacy_genai_names_only() {
+    let captured = capture(run_agent).await;
+    let names = metric_names(&captured);
+
+    for name in LEGACY_ONLY.into_iter().chain([GENERIC_DURATION]) {
+        assert!(names.contains(name), "{name} missing: {names:?}");
+    }
+    for name in LATEST_GENAI {
+        assert!(!names.contains(name), "{name} is opt-in: {names:?}");
+    }
+    assert!(names.contains("rig.tool.call_count"), "{names:?}");
+}
+
+#[tokio::test]
+async fn latest_records_the_current_genai_names_only() {
+    let captured = capture_as(GenAiSemconv::Latest, run_agent).await;
+    let all = points(&captured);
+    let names: std::collections::BTreeSet<String> = all.iter().map(|p| p.name.clone()).collect();
+
+    // The generic name is absent here: run_agent has no operation without a
+    // dedicated metric. The rerank test below covers it.
+    for name in LEGACY_ONLY.into_iter().chain([GENERIC_DURATION]) {
+        assert!(!names.contains(name), "{name} is legacy: {names:?}");
+    }
+    for name in LATEST_RUN {
+        assert!(names.contains(name), "{name} missing: {names:?}");
+    }
+    // Two chat spans, one tool call and one run.
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.inference.duration",
+            &[("gen_ai.operation.name", "chat")]
+        )[0]
+        .value,
+        2
+    );
+    assert_eq!(find(&all, "gen_ai.execute_tool.duration", &[])[0].value, 1);
+    assert_eq!(find(&all, "gen_ai.invoke_agent.duration", &[])[0].value, 1);
+    // The usage counters are totals over the model calls.
+    assert_eq!(
+        find(&all, "gen_ai.client.inference.usage.input_tokens", &[])[0].value,
+        80
+    );
+    assert_eq!(
+        find(&all, "gen_ai.client.inference.usage.output_tokens", &[])[0].value,
+        7
+    );
+    // Rig's own metrics are the same in every mode.
+    assert_eq!(find(&all, "rig.tool.call_count", &[])[0].value, 1);
+}
+
+#[tokio::test]
+async fn duplicate_records_the_legacy_and_the_current_names_together() {
+    let captured = capture_as(GenAiSemconv::Duplicate, run_agent).await;
+    let all = points(&captured);
+    let names: std::collections::BTreeSet<String> = all.iter().map(|p| p.name.clone()).collect();
+
+    for name in LEGACY_ONLY
+        .into_iter()
+        .chain([GENERIC_DURATION])
+        .chain(LATEST_RUN)
+    {
+        assert!(names.contains(name), "{name} missing: {names:?}");
+    }
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.operation.duration",
+            &[("gen_ai.operation.name", "chat")]
+        )[0]
+        .value,
+        2
+    );
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.inference.duration",
+            &[("gen_ai.operation.name", "chat")]
+        )[0]
+        .value,
+        2
+    );
+    assert_eq!(
+        find(&all, "gen_ai.client.inference.usage.input_tokens", &[])[0].value,
+        80
+    );
+    // The legacy histogram counts the two model calls.
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.token.usage",
+            &[("gen_ai.token.type", "input")]
+        )[0]
+        .value,
+        2
+    );
+}
+
+/// The bucket boundaries of the histogram point for `operation`.
+fn histogram_bounds(captured: &Captured, name: &str, operation: &str) -> Option<Vec<f64>> {
+    let resource_metrics = captured.metrics.get_finished_metrics().unwrap();
+    let last = resource_metrics.last()?;
+    for scope in last.scope_metrics() {
+        for metric in scope.metrics() {
+            if metric.name() != name {
+                continue;
+            }
+            if let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() {
+                for point in histogram.data_points() {
+                    let is_operation = point.attributes().any(|kv| {
+                        kv.key.as_str() == "gen_ai.operation.name"
+                            && kv.value.to_string() == operation
+                    });
+                    if is_operation {
+                        return Some(point.bounds().collect());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+const SPEC_BUCKETS: [f64; 12] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+const LEGACY_BUCKETS: [f64; 14] = [
+    0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
+];
+
+/// A rerank span: an operation with no dedicated duration metric.
+async fn run_rerank() {
+    let span = tracing::info_span!(
+        "rerank",
+        gen_ai.operation.name = "rerank",
+        gen_ai.provider.name = "mock",
+        gen_ai.request.model = "mock-reranker"
+    );
+    drop(span);
+}
+
+#[tokio::test]
+async fn latest_keeps_the_generic_duration_for_operations_without_a_dedicated_metric() {
+    let captured = capture_as(GenAiSemconv::Latest, run_rerank).await;
+    let all = points(&captured);
+
+    assert_eq!(
+        find(
+            &all,
+            GENERIC_DURATION,
+            &[("gen_ai.operation.name", "rerank")]
+        )[0]
+        .value,
+        1
+    );
+    assert_eq!(
+        histogram_bounds(&captured, GENERIC_DURATION, "rerank").unwrap(),
+        SPEC_BUCKETS.to_vec()
+    );
+    assert!(!metric_names(&captured).contains("gen_ai.client.token.usage"));
+}
+
+#[tokio::test]
+async fn duplicate_keeps_the_legacy_buckets_on_the_generic_duration() {
+    let captured = capture_as(GenAiSemconv::Duplicate, run_rerank).await;
+    assert_eq!(
+        histogram_bounds(&captured, GENERIC_DURATION, "rerank").unwrap(),
+        LEGACY_BUCKETS.to_vec()
+    );
+}
+
+/// Child-process checks: the environment variable reaches the builder when no
+/// explicit option is given. The parent test runs this same test binary once
+/// per case, with the variable set in the child only, so no test in this
+/// process touches the environment.
+#[tokio::test]
+async fn env_child() {
+    let Ok(expect) = std::env::var("RIG_OTEL_ENV_CHILD") else {
+        return;
+    };
+    let (explicit, expect) = match expect.strip_prefix("explicit_") {
+        Some(rest) => (Some(GenAiSemconv::Legacy), rest.to_owned()),
+        None => (None, expect),
+    };
+    let captured = match explicit {
+        Some(semconv) => capture_as(semconv, run_agent).await,
+        None => capture_from_env(run_agent).await,
+    };
+    let names = metric_names(&captured);
+    let legacy = names.contains(GENERIC_DURATION) && names.contains("gen_ai.client.token.usage");
+    let latest = names.contains("gen_ai.client.inference.duration");
+    match expect.as_str() {
+        "legacy" => assert!(legacy && !latest, "{names:?}"),
+        "latest" => assert!(!legacy && latest, "{names:?}"),
+        "duplicate" => assert!(legacy && latest, "{names:?}"),
+        other => panic!("unknown expectation {other}"),
+    }
+}
+
+fn run_env_child(opt_in: Option<&str>, expect: &str) {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "otel::env_child"])
+        .env("RIG_OTEL_ENV_CHILD", expect);
+    match opt_in {
+        Some(value) => command.env("OTEL_SEMCONV_STABILITY_OPT_IN", value),
+        None => command.env_remove("OTEL_SEMCONV_STABILITY_OPT_IN"),
+    };
+    let status = command.status().unwrap();
+    assert!(status.success(), "{expect} with {opt_in:?}: {status}");
+}
+
+#[test]
+fn the_env_var_selects_the_names_when_no_option_is_given() {
+    run_env_child(None, "legacy");
+    run_env_child(Some("unknown_value"), "legacy");
+    run_env_child(Some("gen_ai_latest_experimental"), "latest");
+    run_env_child(Some("http_stable, gen_ai_latest_experimental"), "latest");
+    run_env_child(Some("gen_ai_latest_experimental/dup"), "duplicate");
+    run_env_child(
+        Some("gen_ai_latest_experimental,gen_ai_latest_experimental/dup"),
+        "duplicate",
+    );
+}
+
+#[test]
+fn the_explicit_option_wins_over_the_env_var_in_a_child() {
+    run_env_child(Some("gen_ai_latest_experimental/dup"), "explicit_legacy");
 }
