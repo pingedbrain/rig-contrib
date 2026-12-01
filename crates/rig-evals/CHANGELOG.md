@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Docs: the README's CI section has a GitHub Actions workflow that runs an eval binary, publishes its JUnit file as a test report, appends the Markdown report to the job summary, and fails on `Report::passed()` false.
+
 ## 0.47.8 (2026-11-30)
 
 - No changes; released with the other crates.
