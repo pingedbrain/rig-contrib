@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.9 (2026-12-01)
 
 - Docs: the README's CI section has a GitHub Actions workflow that runs an eval binary, publishes its JUnit file as a test report, appends the Markdown report to the job summary, and fails on `Report::passed()` false.
 

@@ -1468,7 +1468,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "full-stack-example"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "anyhow",
  "opentelemetry_sdk",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "rig-a2a"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
@@ -3184,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "rig-ag-ui"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3227,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "rig-agentcore"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "rig-evals"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "rig-mcp-server"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "rig-multiagent"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "futures",
  "opentelemetry",
@@ -3408,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "rig-otel"
-version = "0.47.8"
+version = "0.47.9"
 dependencies = [
  "async-trait",
  "aws-config",
