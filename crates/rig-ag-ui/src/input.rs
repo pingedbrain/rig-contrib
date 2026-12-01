@@ -139,6 +139,16 @@ pub(crate) struct Plan {
 #[error("{0}")]
 pub(crate) struct InputError(pub(crate) String);
 
+/// `text`, cut to 64 characters (with `...` when cut) for errors and logs.
+pub(crate) fn clip(text: &str) -> String {
+    const MAX: usize = 64;
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(MAX).collect();
+    format!("{head}...")
+}
+
 /// The AG-UI protocol version a request asks for: `1.x` is served, and
 /// anything else is refused before the stream opens. A newer minor than
 /// this crate speaks is served with a warning.
@@ -291,9 +301,11 @@ fn user_content(content: InputUserContent, index: usize) -> Result<Vec<UserConte
 /// One content part. Kinds the crate cannot send to a model are skipped
 /// with a warning, as the spec asks; a malformed part is an error.
 fn user_part(part: &Value, index: usize) -> Result<Option<UserContent>, InputError> {
-    let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
+    let raw = part.get("type").and_then(Value::as_str).unwrap_or_default();
+    // The client chose this text: it is clipped before it reaches an error or a log.
+    let kind = clip(raw);
     let bad = |reason: &str| InputError(format!("message {index}: a {kind} part {reason}"));
-    match kind {
+    match raw {
         "text" => {
             let text = part
                 .get("text")
@@ -312,11 +324,11 @@ fn user_part(part: &Value, index: usize) -> Result<Option<UserContent>, InputErr
             let data = match source.get("type").and_then(Value::as_str) {
                 Some("data") => value,
                 Some("url") => {
-                    return Ok(Some(url_part(kind, value, mime)));
+                    return Ok(Some(url_part(raw, value, mime)));
                 }
                 _ => return Err(bad("has an unknown source type")),
             };
-            if kind == "image" {
+            if raw == "image" {
                 Ok(Some(UserContent::Image(Image {
                     data: DocumentSourceKind::Base64(data),
                     media_type: mime.and_then(image_media_type),
@@ -331,9 +343,9 @@ fn user_part(part: &Value, index: usize) -> Result<Option<UserContent>, InputErr
                 })))
             }
         }
-        other => {
+        _ => {
             tracing::warn!(
-                kind = other,
+                kind = %kind,
                 message = index,
                 "a content part the crate cannot send to the model is skipped"
             );

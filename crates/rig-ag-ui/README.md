@@ -9,7 +9,8 @@ server-sent events:
   reasoning (when enabled), and a final `RUN_FINISHED` or `RUN_ERROR`.
 - **Frontend tools** work without server state: `AgUiServer::from_factory(build)` builds
   the agent for each run with the client's tools. A call to a frontend tool ends the run
-  with the call pending, and the client's next run carries its answer.
+  with that call pending, and the client's next run carries its answer. Backend calls
+  made in the same model turn are answered in the same run.
 - **Conversations** live with the client, as AG-UI defines them. Each run carries the
   whole history, so the server keeps none.
 
@@ -35,15 +36,17 @@ tool and frontend tools. Targets Rig 0.47. Native only (no wasm).
 ## Frontend tools
 
 Tools that run in the browser are the client's `tools`. The agent cannot take tools per
-run, so the server builds the agent per run with a factory:
+run, so the server builds the agent per run with a factory. The factory receives the
+client's tools and must attach them, and it must not panic:
 
 ```rust,no_run
 use rig_ag_ui::{AgUiServer, DynamicTool};
 use rig_agent::{Agent, AgentBuilder};
-use rig_core::providers::openai::{self, OpenAI};
+use rig_core::DynModel;
+use rig_core::operation::Completion;
 
-fn build(frontend: Vec<DynamicTool>) -> Agent {
-    let model = OpenAI::from_env().expect("a key").completion(openai::GPT_5_4_MINI);
+/// Builds the agent for one run. `model` is cloned from the handle the server owns.
+fn build(model: DynModel<Completion>, frontend: Vec<DynamicTool>) -> Agent {
     AgentBuilder::new(model)
         .name("helper")
         .dynamic_tools(frontend)
@@ -51,23 +54,34 @@ fn build(frontend: Vec<DynamicTool>) -> Agent {
         .build()
 }
 
-let app = AgUiServer::from_factory(build).into_router();
+fn serve(model: DynModel<Completion>) -> axum::Router {
+    AgUiServer::from_factory(move |frontend| build(model.clone(), frontend)).into_router()
+}
 ```
 
 The factory receives each client tool as a `DynamicTool` with the client's name, description
-and JSON schema. The body never runs. When the model calls one, the server stops the
-dispatch, streams the call, and ends the run with `RUN_FINISHED`. Its
-`outcome.pendingToolCallIds` lists the calls the client must answer. The client runs the
-tool and starts a new run whose `messages` hold one `tool` message per call.
+and JSON schema. The body never runs. How a run with frontend tools behaves:
 
-Rules:
+- **One call at a time.** While a run has frontend tools, the server sets Rig's
+  `tool_concurrency` to 1. Calls run in the order the model made them.
+- **A frontend call stops the run.** The server denies its dispatch, so the tool body never
+  runs. Calls before it in the batch have run, and their outputs are streamed as results.
+  Calls after it did not run; each is answered with a result that says so, and the model can
+  call it again in a later run.
+- **Only frontend calls are pending.** The run ends with `RUN_FINISHED`, success, and
+  `outcome.pendingToolCallIds` lists the frontend calls the client must answer. The client
+  runs the tool and starts a new run whose `messages` hold one `tool` message per call.
+- **A stop by another hook is not pending.** A run that Rig cancels for another reason ends
+  with the `cancelled` outcome and no pending calls.
+
+Other rules:
 
 - A client tool with the name of a backend tool the factory gives every agent is ignored,
-  with a warning. The backend tool wins.
-- The factory runs once when the server is built, with no tools, to learn those names.
+  with a warning. The backend tool wins. A repeated name, or an empty one, is ignored too.
+- The factory runs once when the server is built, with an empty `Vec`, to learn the backend
+  tool names. Its agent is dropped after that. A tool the factory adds only when the `Vec` is
+  non-empty is not in that set.
 - `AgUiServer::new(agent)` ignores the client's `tools`, with a debug log.
-- A run with several calls, some frontend and some backend, leaves unanswered backend
-  calls pending too. The model may call them again in the next run.
 
 ## Ordering and errors
 
@@ -89,10 +103,15 @@ Errors:
 | Model reached `max_turns` | `RUN_ERROR` with code `max_turns` and a hint |
 | Provider failure | `RUN_ERROR` with `rate_limited`, `provider_auth`, `provider_unavailable`, `provider_rejected` or `run_failed` |
 | Stream ended with no answer | `RUN_ERROR` with code `no_answer` |
-| `max_run_duration` passed | `RUN_FINISHED` with the `cancelled` outcome, after closing open items |
+| `max_run_duration` passed, or a stop by another hook | `RUN_FINISHED` with the `cancelled` outcome, after closing open items |
 
 The provider's own error text is never sent to the client. Each error code has a fixed
 message.
+
+The cancelled outcome has the shape `{"type": "cancelled"}`. The protocol's schema defines
+it as `RunFinishedCancelledOutcomeSchema` in `sdks/typescript/packages/core/src/generated/schemas.ts`
+of [ag-ui-protocol/ag-ui](https://github.com/ag-ui-protocol/ag-ui). The interop job checks the
+official client accepts it.
 
 ## Limits and security
 
@@ -100,16 +119,21 @@ message.
 |---|---|
 | Run time limit | `max_run_duration` (600 s) |
 | Concurrent runs | `max_concurrent_runs` (32) |
-| Request size | `max_request_bytes` (2 MiB) |
-| Bearer token | `bearer_token` (none) |
+| Request size | `max_request_bytes` (2 MiB), covering messages, frontend tools and context together |
+| Bearer token | `bearer_token` (none); the `Bearer` scheme is matched without case |
 | Host allowlist | `allowed_hosts` (off) |
 | Reasoning events | `reasoning` (off) |
+
+The body limit is the only limit on input size. The crate sets no separate limit for
+messages, tools or context. A run whose client has gone away is noticed when the next
+keep-alive comment (every 5 seconds) fails to write, and then its slot is released.
 
 `reasoning(true)` streams the model's reasoning. Some providers return raw chain of
 thought, so it is off by default.
 
-Message content is not written to logs. Prompts and replies go on the trace only when
-the agent sets `AgentBuilder::record_content_telemetry(true)`, as in Rig.
+Message content is not written to logs. Content-part kinds and tool names the client sends
+are cut to 64 characters before they reach an error or a log. Prompts and replies go on the
+trace only when the agent sets `AgentBuilder::record_content_telemetry(true)`, as in Rig.
 
 ## CORS
 
@@ -144,9 +168,9 @@ present, else the thread id.
 ## Interoperability
 
 `interop/` drives the keyless `ag_ui_echo_server` example with the official
-`@ag-ui/client` (`HttpAgent`, pinned in `interop/package-lock.json`). The client's own
-verifier checks each stream. The cases are a text run, a backend tool call, a frontend
-tool round trip, and a refused call without the token.
+`@ag-ui/client` 1.0.5 (`HttpAgent`, pinned in `interop/package-lock.json`). Each stream
+goes through the client's protocol verifier. The cases are a text run, a backend tool call,
+a frontend tool round trip, a refused call without the token, and the `cancelled` outcome.
 
 ```sh
 cargo build -p rig-ag-ui --examples

@@ -115,3 +115,60 @@ async fn a_run_past_its_time_limit_finishes_as_cancelled() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_client_that_disconnects_releases_its_slot() -> anyhow::Result<()> {
+    // Run 1 waits on a slow backend tool and then its client goes away. Run 2
+    // must get a slot once the server notices, within the keep-alive interval.
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("c1", "slow", json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("ok"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let tool = DynamicTool::new(
+        ToolName::new("slow").expect("a name"),
+        "Takes a long time",
+        json!({"type": "object"}),
+        slow,
+    );
+    let agent = AgentBuilder::new(model)
+        .name("Helper")
+        .dynamic_tool(tool)
+        .default_max_turns(4)
+        .build();
+    let url = spawn(AgUiServer::new(agent).max_concurrent_runs(1)).await?;
+
+    let client = reqwest::Client::new();
+    let body = run_input("run-1", json!([{"role": "user", "content": "go"}]));
+    let first = client.post(format!("{url}/")).json(&body).send().await?;
+    ensure!(first.status() == 200, "the first run starts");
+    drop(first);
+    drop(client);
+
+    let mut served = false;
+    for _ in 0..40 {
+        let second = post(
+            &url,
+            &run_input("run-2", json!([{"role": "user", "content": "hi"}])),
+            None,
+        )
+        .await?;
+        if second.status() == 200 {
+            served = true;
+            break;
+        }
+        ensure!(
+            second.status() == 503,
+            "only a full server answers 503, got {}",
+            second.status()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    ensure!(served, "the slot of the disconnected run was not released");
+    Ok(())
+}

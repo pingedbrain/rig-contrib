@@ -36,6 +36,17 @@ pub(crate) struct Shared {
     pub(crate) reasoning: bool,
 }
 
+/// Reported for a backend call that did not run because the run stopped for
+/// a frontend tool first.
+const NOT_RUN: &str = "The tool did not run: the run stopped for a frontend tool first.";
+
+/// A call the run started and has not answered yet.
+#[derive(Debug)]
+struct Call {
+    id: String,
+    name: String,
+}
+
 /// Turns Rig's stream items into AG-UI events, and keeps the bookkeeping the
 /// ordering rules need: which messages, reasoning spans and calls are open,
 /// and which calls wait for an answer.
@@ -45,29 +56,43 @@ pub(crate) struct Mapper {
     run_id: String,
     reasoning: bool,
     minted: u64,
+    /// The names of the frontend tools of this run. Only their calls can be
+    /// left for the client to answer.
+    frontend: HashSet<String>,
     /// The text message of the current model turn, the parent of its calls.
     turn_message: Option<String>,
     /// Whether text was streamed since the last tool result.
     text_since_result: bool,
     texts: BTreeMap<Part, String>,
     reasonings: BTreeMap<Part, String>,
-    /// Calls started and not yet answered, in order.
-    started: Vec<String>,
+    /// Calls started and not yet answered, in start order.
+    started: Vec<Call>,
+    /// Output of backend calls as Rig reports it while the batch runs, by
+    /// call id and item index. A batch that stops keeps these answers.
+    outputs: BTreeMap<String, Vec<(usize, String)>>,
 }
 
 impl Mapper {
-    /// A mapper for one run. `reasoning` turns reasoning parts into events.
-    pub(crate) fn new(thread_id: &str, run_id: &str, reasoning: bool) -> Self {
+    /// A mapper for one run. `reasoning` turns reasoning parts into events;
+    /// `frontend` names the tools the client runs.
+    pub(crate) fn new(
+        thread_id: &str,
+        run_id: &str,
+        reasoning: bool,
+        frontend: HashSet<String>,
+    ) -> Self {
         Self {
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),
             reasoning,
             minted: 0,
+            frontend,
             turn_message: None,
             text_since_result: false,
             texts: BTreeMap::new(),
             reasonings: BTreeMap::new(),
             started: Vec::new(),
+            outputs: BTreeMap::new(),
         }
     }
 
@@ -85,11 +110,6 @@ impl Mapper {
         format!("{}-{}", self.run_id, self.minted)
     }
 
-    /// Calls started and not yet answered, in start order.
-    pub(crate) fn pending(&self) -> Vec<String> {
-        self.started.clone()
-    }
-
     /// Events for one Rig stream item.
     pub(crate) fn on(&mut self, item: &MultiTurnStreamItem) -> Vec<Event> {
         let mut out = Vec::new();
@@ -104,7 +124,7 @@ impl Mapper {
                     .unwrap_or_else(|_| "{}".to_owned());
                 out.push(Event::ToolCallStart {
                     tool_call_id: id.clone(),
-                    tool_call_name: name,
+                    tool_call_name: name.clone(),
                     parent_message_id: self.turn_message.clone(),
                 });
                 out.push(Event::ToolCallArgs {
@@ -114,27 +134,27 @@ impl Mapper {
                 out.push(Event::ToolCallEnd {
                     tool_call_id: id.clone(),
                 });
-                self.started.push(id);
+                self.started.push(Call { id, name });
+            }
+            MultiTurnStreamItem::ToolResultItem {
+                tool_result,
+                index,
+                count: _,
+            } => {
+                // Held, not sent: a batch that stops reports these answers
+                // through `frontend_stop`. A finished batch sends its
+                // committed `ToolResult` instead.
+                let text = render(&tool_result.content);
+                self.outputs
+                    .entry(tool_result.call.to_string())
+                    .or_default()
+                    .push((*index, text));
             }
             MultiTurnStreamItem::ToolResult { tool_result } => {
                 let id = tool_result.call.to_string();
-                let content = tool_result
-                    .content
-                    .iter()
-                    .filter_map(|item| match item {
-                        ToolResultContent::Text(text) => Some(text.text.clone()),
-                        ToolResultContent::Json { value } => Some(value.to_string()),
-                        ToolResultContent::Image(_) => {
-                            tracing::warn!(
-                                call = %id,
-                                "an image tool result is not sent over AG-UI 1.0; dropped"
-                            );
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.started.retain(|call| call != &id);
+                let content = render(&tool_result.content);
+                self.started.retain(|call| call.id != id);
+                self.outputs.remove(&id);
                 let message_id = self.mint();
                 out.push(Event::ToolCallResult {
                     message_id,
@@ -148,7 +168,7 @@ impl Mapper {
                 self.turn_message = None;
             }
             // A turn's calls follow its completion, so the parent is kept until
-            // the batch is answered (see below).
+            // the batch is answered (see `ToolResult` above).
             MultiTurnStreamItem::CompletionCall(_) => {}
             MultiTurnStreamItem::ModelTurnRetried { turn } => {
                 tracing::warn!(turn, "a model turn was rejected by a hook and retried");
@@ -239,6 +259,40 @@ impl Mapper {
         }
     }
 
+    /// The run stopped for a frontend tool. Every backend call still waiting
+    /// gets a result: the output it settled with, or `NOT_RUN` when it never
+    /// ran. Returns those results, and the frontend calls the client must
+    /// answer, in start order. Nothing else is left open for the client.
+    pub(crate) fn frontend_stop(&mut self) -> (Vec<Event>, Vec<String>) {
+        let mut out = Vec::new();
+        let mut pending = Vec::new();
+        for call in std::mem::take(&mut self.started) {
+            if self.frontend.contains(&call.name) {
+                pending.push(call.id);
+                continue;
+            }
+            let mut items = self.outputs.remove(&call.id).unwrap_or_default();
+            items.sort_by_key(|(index, _)| *index);
+            let content = if items.is_empty() {
+                NOT_RUN.to_owned()
+            } else {
+                items
+                    .into_iter()
+                    .map(|(_, text)| text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let message_id = self.mint();
+            out.push(Event::ToolCallResult {
+                message_id,
+                tool_call_id: call.id,
+                content,
+                role: "tool",
+            });
+        }
+        (out, pending)
+    }
+
     /// Closes what is open, then ends the run with `outcome`.
     pub(crate) fn finish(&mut self, outcome: Outcome) -> Vec<Event> {
         let mut out = self.close_open();
@@ -270,6 +324,22 @@ impl Mapper {
         }
         out
     }
+}
+
+/// The text of a tool's output. Images are dropped: AG-UI 1.0 tool results are text.
+fn render(content: &[ToolResultContent]) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolResultContent::Text(text) => Some(text.text.clone()),
+            ToolResultContent::Json { value } => Some(value.to_string()),
+            ToolResultContent::Image(_) => {
+                tracing::warn!("an image tool result is not sent over AG-UI 1.0; dropped");
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Denies the dispatch of a frontend tool. Rig then stops the run before the
@@ -317,29 +387,29 @@ fn proxy(tool: &FrontendTool) -> Option<DynamicTool> {
     ))
 }
 
-/// The client's tools that can run in this run: no duplicate names, and no
-/// name a backend tool already has. Returns the frontend tools and the proxies.
-fn frontend_tools(
+/// The client's tools that can run in this run: a name a backend tool
+/// already has is ignored, as is a repeated name and a name Rig cannot use.
+/// Each drop is logged.
+fn accepted(
     tools: Vec<FrontendTool>,
     backend: &HashSet<String>,
     run_id: &str,
-) -> (Vec<DynamicTool>, HashSet<String>) {
-    let mut seen = HashSet::new();
-    let mut proxies = Vec::new();
+) -> Vec<FrontendTool> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
     for tool in tools {
         if backend.contains(&tool.name) {
-            tracing::warn!(run = run_id, tool = %tool.name, "a frontend tool has a backend tool's name; ignored");
-            continue;
-        }
-        if !seen.insert(tool.name.clone()) {
-            tracing::warn!(run = run_id, tool = %tool.name, "a frontend tool name is listed twice; the second is ignored");
-            continue;
-        }
-        if let Some(proxy) = proxy(&tool) {
-            proxies.push(proxy);
+            tracing::warn!(run = run_id, tool = %crate::input::clip(&tool.name), "a frontend tool has a backend tool's name; ignored");
+        } else if seen.contains(&tool.name) {
+            tracing::warn!(run = run_id, tool = %crate::input::clip(&tool.name), "a frontend tool name is listed twice; the second is ignored");
+        } else if ToolName::new(tool.name.clone()).is_err() {
+            tracing::warn!(run = run_id, tool = %crate::input::clip(&tool.name), "a frontend tool has an empty name; ignored");
+        } else {
+            seen.insert(tool.name.clone());
+            out.push(tool);
         }
     }
-    (proxies, seen)
+    out
 }
 
 /// Ends a run's span as `disconnected` when the stream is dropped before a
@@ -430,7 +500,19 @@ pub(crate) fn run(
         let _permit = permit;
         let Plan { thread_id, run_id, history, prompt, documents, frontend } = plan;
         let mut guard = OutcomeGuard { span: span.clone(), recorded: false };
-        let mut mapper = Mapper::new(&thread_id, &run_id, shared.reasoning);
+        let names: HashSet<String> = match &shared.source {
+            Source::Fixed(_) => {
+                if !frontend.is_empty() {
+                    tracing::debug!(run = %run_id, "frontend tools are ignored: the server was built with AgUiServer::new");
+                }
+                HashSet::new()
+            }
+            Source::Factory { backend, .. } => accepted(frontend.clone(), backend, &run_id)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect(),
+        };
+        let mut mapper = Mapper::new(&thread_id, &run_id, shared.reasoning, names.clone());
         yield sse(&mapper.started());
 
         let Some(prompt) = prompt else {
@@ -442,16 +524,14 @@ pub(crate) fn run(
             return;
         };
 
-        let (agent, frontend_names) = match &shared.source {
-            Source::Fixed(agent) => {
-                if !frontend.is_empty() {
-                    tracing::debug!(run = %run_id, "frontend tools are ignored: the server was built with AgUiServer::new");
-                }
-                (agent.clone(), HashSet::new())
-            }
+        let agent = match &shared.source {
+            Source::Fixed(agent) => agent.clone(),
             Source::Factory { build, backend } => {
-                let (proxies, names) = frontend_tools(frontend, backend, &run_id);
-                ((build)(proxies), names)
+                let proxies: Vec<DynamicTool> = accepted(frontend, backend, &run_id)
+                    .iter()
+                    .filter_map(proxy)
+                    .collect();
+                (build)(proxies)
             }
         };
         let mut runner = agent
@@ -459,11 +539,15 @@ pub(crate) fn run(
             .history(history)
             .documents(documents);
         let stopped = Arc::new(AtomicBool::new(false));
-        if !frontend_names.is_empty() {
-            runner = runner.add_hook(FrontendHook {
-                names: Arc::new(frontend_names),
-                stopped: Arc::clone(&stopped),
-            });
+        if !names.is_empty() {
+            // One call at a time: when a frontend call stops the batch, no
+            // backend call is in flight, so every backend output is known.
+            runner = runner
+                .tool_concurrency(1)
+                .add_hook(FrontendHook {
+                    names: Arc::new(names),
+                    stopped: Arc::clone(&stopped),
+                });
         }
         let mut stream = runner.stream();
         let deadline = Instant::now() + shared.max_run;
@@ -490,14 +574,23 @@ pub(crate) fn run(
                     }
                 }
                 Ok(Some(Err(error))) => {
-                    if stopped.load(Ordering::SeqCst) && matches!(error, PromptError::Cancelled { .. }) {
-                        break Ending::Pending;
+                    if matches!(error, PromptError::Cancelled { .. }) {
+                        // Stopped by our frontend hook, or by some other hook:
+                        // only the first is a frontend stop.
+                        break if stopped.load(Ordering::SeqCst) {
+                            Ending::Pending
+                        } else {
+                            Ending::Cancelled
+                        };
                     }
                     let (code, message) = failure(&error);
                     break Ending::Failed(code, message);
                 }
             }
         };
+        // The model connection is no longer needed: close it before the
+        // terminal events, not when this stream is dropped.
+        drop(stream);
 
         let events = match ending {
             Ending::Answered => {
@@ -505,11 +598,12 @@ pub(crate) fn run(
                 mapper.finish(Outcome::Success { pending_tool_call_ids: None })
             }
             Ending::Pending => {
-                let pending = mapper.pending();
+                let (mut events, pending) = mapper.frontend_stop();
                 guard.record("pending_tools");
-                mapper.finish(Outcome::Success {
+                events.extend(mapper.finish(Outcome::Success {
                     pending_tool_call_ids: (!pending.is_empty()).then_some(pending),
-                })
+                }));
+                events
             }
             Ending::Cancelled => {
                 guard.record("cancelled");

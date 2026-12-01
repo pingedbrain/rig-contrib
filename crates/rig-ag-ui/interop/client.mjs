@@ -7,7 +7,8 @@
 // "pong", then a backend call to `weather` and "sunny", then a frontend call
 // to `confirm` and "deployed". The cases below run in that order.
 
-import { HttpAgent } from "@ag-ui/client";
+import { HttpAgent, verifyEvents } from "@ag-ui/client";
+import { from } from "rxjs";
 
 const [base, token] = process.argv.slice(2);
 if (!base || !token) {
@@ -108,6 +109,31 @@ cases.push(["a call without the token fails", async () => {
     console.log(`  refused as expected: ${error.message}`);
   }
   check(refused, "the run without the token must fail");
+}]);
+
+/** Pushes events through the protocol verifier; resolves to what passes, rejects on a violation. */
+function verify(events) {
+  return new Promise((resolve, reject) => {
+    const passed = [];
+    from(events)
+      .pipe(verifyEvents())
+      .subscribe({ next: (event) => passed.push(event), error: reject, complete: () => resolve(passed) });
+  });
+}
+
+cases.push(["cancelled outcome is accepted by the verifier", async () => {
+  const started = { type: "RUN_STARTED", threadId: "t", runId: "r", protocolVersion: "1.0" };
+  const cancelled = { type: "RUN_FINISHED", threadId: "t", runId: "r", outcome: { type: "cancelled" } };
+  const passed = await verify([started, cancelled]);
+  check(passed.length === 2, `the verifier passed ${passed.length} of 2 events`);
+  // Control: the verifier is active, so an event after the end is refused.
+  let refused = false;
+  try {
+    await verify([started, cancelled, { type: "TEXT_MESSAGE_START", messageId: "m", role: "assistant" }]);
+  } catch (error) {
+    refused = true;
+  }
+  check(refused, "an event after RUN_FINISHED must be refused by the verifier");
 }]);
 
 let failed = 0;

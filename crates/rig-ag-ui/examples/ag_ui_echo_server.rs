@@ -4,10 +4,15 @@
 //! the frontend tool `confirm` (the client answers it) then "deployed".
 //!
 //! ```sh
-//! PORT=3100 AG_UI_TOKEN=secret cargo run -p rig-ag-ui --example ag_ui_echo_server
+//! PORT=3400 AG_UI_TOKEN=secret cargo run -p rig-ag-ui --example ag_ui_echo_server
 //! ```
 //!
-//! `PORT` defaults to 3100. With `AG_UI_TOKEN` set, runs need that bearer token.
+//! `PORT` defaults to 3400. With `AG_UI_TOKEN` set, runs need that bearer token.
+//!
+//! The script is shared by every run the server takes. Each model call takes
+//! the next step, whichever run makes it, so concurrent runs interleave their
+//! steps. Send runs one at a time when the order matters, as `interop/run.sh`
+//! does.
 
 use std::process::ExitCode;
 
@@ -75,7 +80,7 @@ async fn run() -> anyhow::Result<()> {
         Ok(value) => value
             .parse()
             .with_context(|| format!("PORT must be a port number, got {value:?}"))?,
-        Err(_) => 3100,
+        Err(_) => 3400,
     };
     let model = MockCompletionModel::from_stream_turns(script());
     let build = move |frontend: Vec<DynamicTool>| -> Agent {

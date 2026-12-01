@@ -25,6 +25,11 @@ pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 32;
 /// The time a run may take. Past it, the run is stopped and finishes as cancelled.
 pub const DEFAULT_MAX_RUN_DURATION: Duration = Duration::from_secs(600);
 
+/// A comment line is sent this often while a run waits on a model or a tool.
+/// A write to a closed connection then fails, which ends the run, so a client
+/// that went away releases its concurrency slot within this time.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+
 /// Builds the agent a run uses. Called once at construction (with no tools)
 /// and then once per run with the client's frontend tools as proxies.
 pub(crate) type Factory = Arc<dyn Fn(Vec<DynamicTool>) -> Agent + Send + Sync>;
@@ -83,8 +88,16 @@ impl AgUiServer {
     /// so the run stops and the client answers the call in its next run.
     ///
     /// A client tool with the name of a tool the factory gives every agent is
-    /// ignored with a warning. The factory runs once at construction, with
-    /// no tools, to learn those names, so keep it cheap.
+    /// ignored with a warning.
+    ///
+    /// The factory runs once at construction, with an empty `Vec`, to learn
+    /// those names. The agent it returns is dropped after that, so keep the
+    /// factory cheap and free of side effects. A tool the factory adds only
+    /// when the `Vec` is non-empty is not in that set. A client tool with its
+    /// name is then not ignored, and it would sit beside the backend tool.
+    ///
+    /// The factory runs on the request path, once per run. It must not panic:
+    /// a panic there ends the connection without an answer.
     ///
     /// ```no_run
     /// use rig_ag_ui::{AgUiServer, DynamicTool};
@@ -127,7 +140,8 @@ impl AgUiServer {
         }
     }
 
-    /// Require `Authorization: Bearer <token>` on every run. Without it the
+    /// Require `Authorization: Bearer <token>` on every run. The scheme is
+    /// matched without case, as RFC 7235 says. Without a valid token the
     /// status is 401.
     #[must_use]
     pub fn bearer_token(mut self, token: impl Into<String>) -> Self {
@@ -149,7 +163,9 @@ impl AgUiServer {
     }
 
     /// Refuse request bodies over `bytes` with HTTP 413. Defaults to
-    /// [`DEFAULT_MAX_REQUEST_BYTES`].
+    /// [`DEFAULT_MAX_REQUEST_BYTES`]. The one body limit covers everything a
+    /// run sends: messages, frontend tools and context. The crate sets no
+    /// separate limit for each.
     #[must_use]
     pub fn max_request_bytes(mut self, bytes: usize) -> Self {
         self.max_request_bytes = bytes;
@@ -192,7 +208,7 @@ impl AgUiServer {
             shared,
             slots: Arc::new(Semaphore::new(self.max_concurrent_runs.max(1))),
         });
-        let expected: Option<Arc<str>> = self.bearer.map(|token| format!("Bearer {token}").into());
+        let expected: Option<Arc<str>> = self.bearer.map(Into::into);
         let runs = axum::Router::new()
             .route("/", axum::routing::post(run_route))
             .with_state(state)
@@ -255,7 +271,7 @@ async fn run_route(
 
     let events = run(Arc::clone(&state.shared), plan, permit, span);
     Sse::new(events)
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
         .into_response()
 }
 
@@ -311,13 +327,22 @@ async fn guard(State(expected): State<Option<Arc<str>>>, request: Request, next:
         .and_then(|value| value.to_str().ok());
     match (expected.as_deref(), given) {
         (None, _) => next.run(request).await,
-        (Some(expected), Some(given)) if same(expected, given) => next.run(request).await,
+        (Some(expected), Some(given)) if bearer_matches(given, expected) => next.run(request).await,
         _ => (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
         )
             .into_response(),
     }
+}
+
+/// Whether `given` is `Bearer <token>` with `token` as expected. The scheme
+/// is compared without case; the token is compared exactly, in constant time.
+fn bearer_matches(given: &str, token: &str) -> bool {
+    let Some((scheme, value)) = given.trim().split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && same(value.trim(), token)
 }
 
 /// Compares in time independent of where the strings differ.

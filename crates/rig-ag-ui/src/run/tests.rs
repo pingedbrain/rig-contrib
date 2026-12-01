@@ -182,7 +182,7 @@ const SUCCESS: Outcome = Outcome::Success {
 
 #[test]
 fn text_only_run_streams_one_message() {
-    let mut mapper = Mapper::new("thread", "run", false);
+    let mut mapper = Mapper::new("thread", "run", false, HashSet::new());
     let json = run_items(
         &mut mapper,
         &[
@@ -210,7 +210,7 @@ fn text_only_run_streams_one_message() {
 
 #[test]
 fn tool_call_and_result_keep_the_turn_parent() {
-    let mut mapper = Mapper::new("thread", "run", false);
+    let mut mapper = Mapper::new("thread", "run", false, HashSet::new());
     let json = run_items(
         &mut mapper,
         &[
@@ -254,11 +254,11 @@ fn reasoning_is_dropped_unless_enabled() {
         end(1),
     ];
 
-    let mut off = Mapper::new("thread", "run", false);
+    let mut off = Mapper::new("thread", "run", false, HashSet::new());
     let quiet = run_items(&mut off, &items, SUCCESS);
     assert!(kinds(&quiet).iter().all(|k| !k.starts_with("REASONING")));
 
-    let mut on = Mapper::new("thread", "run", true);
+    let mut on = Mapper::new("thread", "run", true, HashSet::new());
     let loud = run_items(&mut on, &items, SUCCESS);
     let loud_kinds = kinds(&loud);
     assert!(loud_kinds.contains(&"REASONING_START"));
@@ -268,7 +268,7 @@ fn reasoning_is_dropped_unless_enabled() {
 
 #[test]
 fn cancel_closes_open_message_and_reasoning_before_the_outcome() {
-    let mut mapper = Mapper::new("thread", "run", true);
+    let mut mapper = Mapper::new("thread", "run", true, HashSet::new());
     let mut events = vec![mapper.started()];
     events.extend(mapper.on(&start(0, PartKind::Text)));
     events.extend(mapper.on(&delta(0, "partial", false)));
@@ -290,34 +290,74 @@ fn cancel_closes_open_message_and_reasoning_before_the_outcome() {
     assert_eq!(json[json.len() - 1]["outcome"]["type"], "cancelled");
 }
 
+/// A backend output as Rig reports it while the batch runs.
+fn output(id: &str, text: &str, index: usize) -> MultiTurnStreamItem {
+    MultiTurnStreamItem::ToolResultItem {
+        tool_result: ToolResult {
+            call: CallId::from_wire(id),
+            name: ToolName::new("weather").unwrap(),
+            content: vec![ToolResultContent::Text(Text::new(text))],
+            is_error: false,
+        },
+        index,
+        count: 1,
+    }
+}
+
 #[test]
-fn frontend_stop_lists_exactly_the_unanswered_calls() {
-    let mut mapper = Mapper::new("thread", "run", false);
+fn a_frontend_stop_answers_backend_calls_and_asks_only_for_frontend_calls() {
+    let frontend = HashSet::from(["confirm".to_owned()]);
+    let mut mapper = Mapper::new("thread", "run", false, frontend);
     let mut events = vec![mapper.started()];
+    // A backend call settled before the frontend call, a frontend call, and
+    // a backend call that never got to run.
     for item in [
-        call("c1", "backend"),
-        result("c1", "done"),
+        call("c1", "weather"),
+        output("c1", "sunny", 0),
         call("c2", "confirm"),
-        call("c3", "other"),
+        call("c3", "weather"),
     ] {
         events.extend(mapper.on(&item));
     }
-    let pending = mapper.pending();
-    assert_eq!(pending, ["c2", "c3"]);
+    let (answers, pending) = mapper.frontend_stop();
+    assert_eq!(
+        pending,
+        ["c2"],
+        "only the frontend call is left for the client"
+    );
+    events.extend(answers);
     events.extend(mapper.finish(Outcome::Success {
         pending_tool_call_ids: Some(pending),
     }));
     let json = json_of(&events);
     assert_well_formed(&json);
+    let results: Vec<&Value> = json
+        .iter()
+        .filter(|e| e["type"] == "TOOL_CALL_RESULT")
+        .collect();
+    assert_eq!(results.len(), 2, "every backend call is answered: {json:?}");
+    assert_eq!(results[0]["toolCallId"], "c1");
+    assert_eq!(results[0]["content"], "sunny");
+    assert_eq!(results[1]["toolCallId"], "c3");
+    assert!(
+        results[1]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("did not run")
+    );
+    assert!(
+        json.iter()
+            .all(|e| e["toolCallId"] != "c2" || e["type"] != "TOOL_CALL_RESULT")
+    );
     assert_eq!(
         json[json.len() - 1]["outcome"]["pendingToolCallIds"],
-        json!(["c2", "c3"])
+        json!(["c2"])
     );
 }
 
 #[test]
 fn error_closes_open_items_then_reports() {
-    let mut mapper = Mapper::new("thread", "run", false);
+    let mut mapper = Mapper::new("thread", "run", false, HashSet::new());
     let mut events = vec![mapper.started()];
     events.extend(mapper.on(&start(0, PartKind::Text)));
     events.extend(mapper.on(&delta(0, "half", false)));
@@ -331,7 +371,7 @@ fn error_closes_open_items_then_reports() {
 
 #[test]
 fn empty_text_deltas_are_not_sent() {
-    let mut mapper = Mapper::new("thread", "run", false);
+    let mut mapper = Mapper::new("thread", "run", false, HashSet::new());
     let json = run_items(
         &mut mapper,
         &[start(0, PartKind::Text), delta(0, "", false), end(0)],
@@ -342,7 +382,7 @@ fn empty_text_deltas_are_not_sent() {
 
 #[test]
 fn json_results_are_serialized() {
-    let mut mapper = Mapper::new("thread", "run", false);
+    let mut mapper = Mapper::new("thread", "run", false, HashSet::new());
     let item = MultiTurnStreamItem::ToolResult {
         tool_result: ToolResult {
             call: CallId::from_wire("c9"),
@@ -371,7 +411,7 @@ fn max_turns_is_a_run_error_with_its_own_code() {
     let (code, message) = failure(&error);
     assert_eq!(code, "max_turns");
     assert!(message.contains("default_max_turns"), "{message}");
-    let mut mapper = Mapper::new("thread", "run", false);
+    let mut mapper = Mapper::new("thread", "run", false, HashSet::new());
     let mut events = vec![mapper.started()];
     events.extend(mapper.fail(code, message));
     let json = json_of(&events);
