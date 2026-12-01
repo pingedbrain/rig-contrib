@@ -46,6 +46,8 @@ const MAX_INLINE_TEXT: usize = 20_000;
 const MAX_CARD_BYTES: usize = 1024 * 1024;
 
 /// Why a remote agent could not be reached or did not answer.
+///
+/// This becomes `#[non_exhaustive]` in 0.48, so add a `_ =>` arm to any `match` on it.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
     /// The agent answered with an A2A error.
@@ -118,6 +120,8 @@ pub struct RemoteFile {
 }
 
 /// Where a [`RemoteFile`]'s bytes are.
+///
+/// This becomes `#[non_exhaustive]` in 0.48, so add a `_ =>` arm to any `match` on it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileContent {
     /// Sent inline.
@@ -127,6 +131,8 @@ pub enum FileContent {
 }
 
 /// What [`RemoteAgent::stream`] reports while an answer is written.
+///
+/// This becomes `#[non_exhaustive]` in 0.48, so add a `_ =>` arm to any `match` on it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReplyEvent {
     /// The task moved to this state (working, input required, ...).
