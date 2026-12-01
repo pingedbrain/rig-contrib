@@ -22,6 +22,8 @@ works with Rig 0.47.
   [crates.io](https://crates.io/crates/rig-otel) · [docs](https://docs.rs/rig-otel)
 - **[`rig-evals`](crates/rig-evals)**: Evaluate Rig agents: datasets, built-in and LLM-judge evaluators, AWS AgentCore Evaluations, pass-rate thresholds for CI, JUnit/JSON/Markdown reports.  
   [crates.io](https://crates.io/crates/rig-evals) · [docs](https://docs.rs/rig-evals)
+- **[`rig-agentcore-tools`](crates/rig-agentcore-tools)**: Rig tools that run Python, JavaScript and TypeScript in AWS Bedrock AgentCore Code Interpreter, not on the host.  
+  [crates.io](https://crates.io/crates/rig-agentcore-tools) · [docs](https://docs.rs/rig-agentcore-tools)
 - **[`rig-agentcore`](crates/rig-agentcore)**: Run a Rig agent on AWS Bedrock AgentCore Runtime: its HTTP contract, sessions, streaming and the traces AgentCore reads.  
   [crates.io](https://crates.io/crates/rig-agentcore) · [docs](https://docs.rs/rig-agentcore)
 
