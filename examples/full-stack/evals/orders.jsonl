@@ -1,0 +1,3 @@
+{"id": "order-7-status", "input": "Where is my order 7?", "expected": "Order 7 has shipped and arrives on Friday.", "trajectory": [{"name": "order_desk"}], "assertions": ["gives the status of order 7"]}
+{"id": "order-9-status", "input": "What is the status of order 9?", "expected": "Order 9 is being packed and has no delivery date yet.", "trajectory": [{"name": "order_desk"}], "assertions": ["gives the status of order 9"]}
+{"id": "unknown-order", "input": "Where is order 42?", "expected": "Order 42 was not found.", "trajectory": [{"name": "order_desk"}], "assertions": ["says the order was not found"]}
