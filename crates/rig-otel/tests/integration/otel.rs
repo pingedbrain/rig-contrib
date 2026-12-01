@@ -11,7 +11,7 @@ use rig_agent::AgentBuilder;
 use rig_core::completion::Usage;
 use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use rig_core::tool::{Tool, ToolContext};
-use rig_otel::{SCOPE, SESSION_ID, Telemetry};
+use rig_otel::{GenAiSemconv, SCOPE, SESSION_ID, Telemetry};
 use serde_json::{Value as Json, json};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -63,8 +63,17 @@ struct Captured {
     metrics: InMemoryMetricExporter,
 }
 
-/// Run `body` under telemetry exporting to memory, then flush.
+/// Run `body` under telemetry exporting to memory, then flush. The legacy GenAI
+/// names, pinned explicitly so the environment does not change the result.
 async fn capture<F: Future<Output = ()>>(body: impl FnOnce() -> F) -> Captured {
+    capture_as(GenAiSemconv::Legacy, body).await
+}
+
+/// [`capture`] with the GenAI metric names `semconv` selects.
+async fn capture_as<F: Future<Output = ()>>(
+    semconv: GenAiSemconv,
+    body: impl FnOnce() -> F,
+) -> Captured {
     crate::pin_global_default();
     let spans = InMemorySpanExporter::default();
     let metrics = InMemoryMetricExporterBuilder::new()
@@ -75,6 +84,7 @@ async fn capture<F: Future<Output = ()>>(body: impl FnOnce() -> F) -> Captured {
         .span_exporter(spans.clone())
         .metric_exporter(metrics.clone())
         .logs(false)
+        .metrics_semconv(semconv)
         .build()
         .unwrap();
     let guard = tracing::subscriber::set_default(subscriber);
@@ -716,4 +726,131 @@ async fn token_usage_with_an_agent_span_counts_each_model_call_once() {
     })
     .await;
     assert_token_usage_counts_model_calls_once(&captured);
+}
+
+fn metric_names(captured: &Captured) -> std::collections::BTreeSet<String> {
+    points(captured).into_iter().map(|p| p.name).collect()
+}
+
+const LEGACY_GENAI: [&str; 2] = [
+    "gen_ai.client.operation.duration",
+    "gen_ai.client.token.usage",
+];
+
+const LATEST_GENAI: [&str; 10] = [
+    "gen_ai.client.inference.duration",
+    "gen_ai.client.embeddings.duration",
+    "gen_ai.execute_tool.duration",
+    "gen_ai.invoke_agent.duration",
+    "gen_ai.client.inference.operation.input_tokens",
+    "gen_ai.client.inference.operation.output_tokens",
+    "gen_ai.client.inference.usage.input_tokens",
+    "gen_ai.client.inference.usage.output_tokens",
+    "gen_ai.client.inference.usage.cache_read.input_tokens",
+    "gen_ai.client.inference.usage.cache_write.input_tokens",
+];
+
+/// The current names `run_agent` produces: no embeddings, no cache tokens.
+const LATEST_RUN: [&str; 7] = [
+    "gen_ai.client.inference.duration",
+    "gen_ai.execute_tool.duration",
+    "gen_ai.invoke_agent.duration",
+    "gen_ai.client.inference.operation.input_tokens",
+    "gen_ai.client.inference.operation.output_tokens",
+    "gen_ai.client.inference.usage.input_tokens",
+    "gen_ai.client.inference.usage.output_tokens",
+];
+
+#[tokio::test]
+async fn the_default_records_the_legacy_genai_names_only() {
+    let captured = capture(run_agent).await;
+    let names = metric_names(&captured);
+
+    for name in LEGACY_GENAI {
+        assert!(names.contains(name), "{name} missing: {names:?}");
+    }
+    for name in LATEST_GENAI {
+        assert!(!names.contains(name), "{name} is opt-in: {names:?}");
+    }
+    assert!(names.contains("rig.tool.call_count"), "{names:?}");
+}
+
+#[tokio::test]
+async fn latest_records_the_current_genai_names_only() {
+    let captured = capture_as(GenAiSemconv::Latest, run_agent).await;
+    let all = points(&captured);
+    let names: std::collections::BTreeSet<String> = all.iter().map(|p| p.name.clone()).collect();
+
+    for name in LEGACY_GENAI {
+        assert!(!names.contains(name), "{name} is legacy: {names:?}");
+    }
+    for name in LATEST_RUN {
+        assert!(names.contains(name), "{name} missing: {names:?}");
+    }
+    // Two chat spans, one tool call and one run.
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.inference.duration",
+            &[("gen_ai.operation.name", "chat")]
+        )[0]
+        .value,
+        2
+    );
+    assert_eq!(find(&all, "gen_ai.execute_tool.duration", &[])[0].value, 1);
+    assert_eq!(find(&all, "gen_ai.invoke_agent.duration", &[])[0].value, 1);
+    // The usage counters are totals over the model calls.
+    assert_eq!(
+        find(&all, "gen_ai.client.inference.usage.input_tokens", &[])[0].value,
+        80
+    );
+    assert_eq!(
+        find(&all, "gen_ai.client.inference.usage.output_tokens", &[])[0].value,
+        7
+    );
+    // Rig's own metrics are the same in every mode.
+    assert_eq!(find(&all, "rig.tool.call_count", &[])[0].value, 1);
+}
+
+#[tokio::test]
+async fn duplicate_records_the_legacy_and_the_current_names_together() {
+    let captured = capture_as(GenAiSemconv::Duplicate, run_agent).await;
+    let all = points(&captured);
+    let names: std::collections::BTreeSet<String> = all.iter().map(|p| p.name.clone()).collect();
+
+    for name in LEGACY_GENAI.into_iter().chain(LATEST_RUN) {
+        assert!(names.contains(name), "{name} missing: {names:?}");
+    }
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.operation.duration",
+            &[("gen_ai.operation.name", "chat")]
+        )[0]
+        .value,
+        2
+    );
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.inference.duration",
+            &[("gen_ai.operation.name", "chat")]
+        )[0]
+        .value,
+        2
+    );
+    assert_eq!(
+        find(&all, "gen_ai.client.inference.usage.input_tokens", &[])[0].value,
+        80
+    );
+    // The legacy histogram counts the two model calls.
+    assert_eq!(
+        find(
+            &all,
+            "gen_ai.client.token.usage",
+            &[("gen_ai.token.type", "input")]
+        )[0]
+        .value,
+        2
+    );
 }

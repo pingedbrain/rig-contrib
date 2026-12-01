@@ -9,10 +9,10 @@
 //! - **Traces** over OTLP, to any collector (Jaeger, Grafana Tempo,
 //!   Honeycomb, Langfuse, Phoenix, AWS CloudWatch), configured by the standard
 //!   `OTEL_*` variables.
-//! - **Metrics**: `gen_ai.client.operation.duration`,
-//!   `gen_ai.client.token.usage` and tool and model-request metrics
-//!   (`rig.tool.*`, `rig.model.*`), read from Rig's spans, so no agent code
-//!   changes.
+//! - **Metrics**: the GenAI duration and token metrics, under the legacy names
+//!   by default or the current semantic conventions' names when opted in (see
+//!   [`GenAiSemconv`]), and tool and model-request metrics (`rig.tool.*`,
+//!   `rig.model.*`), read from Rig's spans, so no agent code changes.
 //! - **Sessions**: [`set_session`] gives a span and everything under it a
 //!   `session.id`, the attribute AWS Bedrock AgentCore groups a conversation's
 //!   traces by.
@@ -65,6 +65,7 @@ use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 #[cfg(feature = "aws")]
 pub use aws::AwsError;
+pub use metrics::GenAiSemconv;
 pub use propagation::{extract, inject};
 pub use session::{SESSION_ID, agent_span, set_session};
 
@@ -170,6 +171,7 @@ pub struct TelemetryBuilder {
     >,
     filter: Option<String>,
     logs: Option<bool>,
+    metrics_semconv: Option<GenAiSemconv>,
 }
 
 impl TelemetryBuilder {
@@ -208,6 +210,15 @@ impl TelemetryBuilder {
     /// Defaults to whether `RUST_LOG` is set.
     pub fn logs(mut self, logs: bool) -> Self {
         self.logs = Some(logs);
+        self
+    }
+
+    /// Which GenAI metric names to record. Overrides the
+    /// `OTEL_SEMCONV_STABILITY_OPT_IN` variable when given. Without it, the
+    /// variable decides, and with neither set the legacy names are recorded,
+    /// as before. See [`GenAiSemconv`].
+    pub fn metrics_semconv(mut self, semconv: GenAiSemconv) -> Self {
+        self.metrics_semconv = Some(semconv);
         self
     }
 
@@ -279,13 +290,17 @@ impl TelemetryBuilder {
         let tracer = tracer_provider.tracer_with_scope(scope.clone());
         let meter = opentelemetry::metrics::MeterProvider::meter_with_scope(&meter_provider, scope);
 
+        let semconv = metrics::resolve_semconv(
+            self.metrics_semconv,
+            std::env::var(metrics::OPT_IN_VAR).ok().as_deref(),
+        );
         let directive = self.filter.unwrap_or_else(|| "info".to_owned());
         let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = vec![
             tracing_opentelemetry::layer()
                 .with_tracer(tracer)
                 .with_filter(EnvFilter::new(&directive))
                 .boxed(),
-            metrics::GenAiMetrics::new(&meter)
+            metrics::GenAiMetrics::new(&meter, semconv)
                 .with_filter(EnvFilter::new(&directive))
                 .boxed(),
         ];
