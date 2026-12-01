@@ -3,7 +3,7 @@ members = ["crates/*", "examples/full-stack"]
 resolver = "3"
 
 [workspace.package]
-version = "0.47.8"
+version = "0.47.9"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT"
