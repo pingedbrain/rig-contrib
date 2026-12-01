@@ -19,12 +19,12 @@
 //!   [`AgentCoreApp::spawn_task`] is open, so AgentCore Runtime keeps the
 //!   session running until that work ends.
 //!
-//! - prompts and replies go on the spans with [`AgentCoreApp::record_content`].
-//!   Unset, the agent's own
-//!   [`record_content_telemetry`](rig_agent::AgentBuilder::record_content_telemetry) setting applies to
-//!   the agent's spans; the invocation span carries them only when
-//!   `record_content(true)` is set. AgentCore Evaluations needs them to judge
-//!   a session.
+//! - prompts and replies go on the spans only with
+//!   [`AgentCoreApp::record_content`] (off by default, as in Rig). AgentCore
+//!   Evaluations needs them to judge a session. The app's setting overrides
+//!   the agent's own `record_content_telemetry`; with
+//!   [`AgentCoreApp::record_content_from_agent`] the agent's setting applies
+//!   instead when the app's is unset.
 //!
 //! ```no_run
 //! async fn run(agent: rig_agent::Agent) -> Result<(), rig_agentcore::ServeError> {
@@ -136,6 +136,7 @@ struct Inner {
     window: Arc<dyn Recent>,
     summarizing: Option<Summarizing>,
     record_content: Option<bool>,
+    follow_agent_content: bool,
     slots: Option<Arc<Semaphore>>,
     max_run: Option<Duration>,
     max_request_bytes: usize,
@@ -143,6 +144,18 @@ struct Inner {
 }
 
 impl Inner {
+    /// The value passed to each agent run. `None` leaves the agent's own
+    /// setting in place, which only happens with
+    /// [`AgentCoreApp::record_content_from_agent`] and no `record_content`.
+    /// Otherwise an unset app passes `false`, as in 0.47.x.
+    fn runner_content(&self) -> Option<bool> {
+        match self.record_content {
+            Some(record) => Some(record),
+            None if self.follow_agent_content => None,
+            None => Some(false),
+        }
+    }
+
     /// Whether the invocation span carries prompts and answers. With no
     /// [`AgentCoreApp::record_content`] there is no agent setting to follow
     /// here, so it does not.
@@ -161,6 +174,7 @@ impl AgentCoreApp {
                 window: Arc::new(TokenBudget::new(DEFAULT_HISTORY_TOKENS)),
                 summarizing: None,
                 record_content: None,
+                follow_agent_content: false,
                 slots: None,
                 max_run: None,
                 max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
@@ -284,14 +298,27 @@ impl AgentCoreApp {
     ///
     /// Set, this overrides the agent's own
     /// [`record_content_telemetry`](rig_agent::AgentBuilder::record_content_telemetry)
-    /// for every invocation, in both directions. Unset (the default), the
-    /// agent's setting applies to its spans, which is off unless the agent turns
-    /// it on. The invocation span (`gen_ai.task.input`, `gen_ai.task.output` and
-    /// the `agentcore.invocation.*` fields) has no agent setting to follow, so it
-    /// carries content only when this is set to `true`.
+    /// for every invocation, in both directions. Unset, the app passes `false`
+    /// to the agent unless [`record_content_from_agent`](Self::record_content_from_agent)
+    /// is called. The invocation span (`gen_ai.task.input`, `gen_ai.task.output`
+    /// and the `agentcore.invocation.*` fields) has no agent setting to follow,
+    /// so it carries content only when this is set to `true`.
     #[must_use]
     pub fn record_content(self, record: bool) -> Self {
         self.rebuild(|inner| inner.record_content = Some(record))
+    }
+
+    /// Let the agent's own
+    /// [`record_content_telemetry`](rig_agent::AgentBuilder::record_content_telemetry)
+    /// apply when [`record_content`](Self::record_content) is not set. Without
+    /// this call an unset app passes `false`, so the agent's setting is ignored.
+    ///
+    /// This is opt-in in 0.47.x. In 0.48 the agent's setting becomes the
+    /// default when the app is unset (see issue #98). `record_content(false)`
+    /// keeps the 0.47.x behaviour then. `record_content` always wins when set.
+    #[must_use]
+    pub fn record_content_from_agent(self) -> Self {
+        self.rebuild(|inner| inner.follow_agent_content = true)
     }
 
     /// Run at most `max` invocations at once (at least one). An invocation
@@ -596,7 +623,7 @@ async fn whole(
         }
     };
     let request = inner.agent.prompt(prompt).history(history);
-    let request = match inner.record_content {
+    let request = match inner.runner_content() {
         Some(record) => request.record_content_telemetry(record),
         None => request,
     };
@@ -717,7 +744,7 @@ fn events(
                 }
             };
             let request = inner.agent.prompt(prompt).history(history);
-            let request = match inner.record_content {
+            let request = match inner.runner_content() {
                 Some(record) => request.record_content_telemetry(record),
                 None => request,
             };

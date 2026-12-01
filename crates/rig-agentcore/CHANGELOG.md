@@ -4,7 +4,7 @@ Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
 ## Unreleased
 
-- Fix: an agent built with `record_content_telemetry(true)` now records content when it is served through `AgentCoreApp`, unless the app sets `record_content(false)`. Before, the app passed `false` on every invocation and overrode the agent. `record_content(true)` or `record_content(false)` on the app still overrides the agent. The invocation span's prompt and answer fields follow `record_content(true)` only.
+- Added: `AgentCoreApp::record_content_from_agent()`. When the app's `record_content` is unset, the agent's own `record_content_telemetry` applies to its spans. Off by default, so 0.47.x behaves as before. `record_content(true)` or `record_content(false)` still overrides. It becomes the default in 0.48; `record_content(false)` keeps the current behaviour then (see #98).
 
 ## 0.47.10 (2026-12-01)
 
