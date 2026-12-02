@@ -189,6 +189,14 @@ impl GraphBuilder {
     /// Keep the progress of runs started with [`run_as`](Graph::run_as) or
     /// [`stream_as`](Graph::stream_as) in `store` (any rig-memory store: a
     /// `DirStore`, a database), so a run that stopped resumes where it was.
+    ///
+    /// A save that fails before a batch of nodes starts, or a load that
+    /// fails, ends the run with [`GraphFailure::Checkpoint`]. A save after a
+    /// node finishes, or at the end of the run, is logged at `warn` and the
+    /// run goes on; a resumed run then runs those nodes again. A tool result
+    /// that cannot be journaled is logged the same way, and its tool may run
+    /// again on resume. An agent node whose journal cannot be loaded fails as
+    /// a [`GraphFailure::Node`], and the other branches keep running.
     pub fn checkpoints(
         mut self,
         store: impl rig_memory::AsyncStore + WasmCompatSend + WasmCompatSync + 'static,

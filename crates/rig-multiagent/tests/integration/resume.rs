@@ -273,7 +273,7 @@ fn release(dir: &std::path::Path) -> (Graph, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
-async fn a_question_outlives_the_process_that_asked_it() {
+async fn a_resumed_run_asks_a_waiting_question_again() {
     let dir = tempfile::tempdir().unwrap();
 
     // The process stops while the question waits for a person.
@@ -337,4 +337,88 @@ async fn a_swarm_resumes_after_a_tool_call_and_a_failed_answer() {
     let run = swarm.run_as("job-2", "ignored on resume").await.unwrap();
     assert_eq!(run.answer, "It has 3 columns.");
     assert_eq!(run.agents, ["researcher"]);
+}
+
+/// A store whose first write succeeds and whose later writes fail.
+#[derive(Clone, Default)]
+struct RefusesLaterWrites {
+    inner: MemoryStore,
+    writes: Arc<AtomicUsize>,
+}
+
+impl AsyncStore for RefusesLaterWrites {
+    async fn read_log_async(&self, name: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.read_log_async(name).await
+    }
+
+    async fn append_log_async(
+        &self,
+        name: &str,
+        len: u64,
+        bytes: &[u8],
+    ) -> Result<(), rig_memory::LogWriteError> {
+        self.inner.append_log_async(name, len, bytes).await
+    }
+
+    async fn replace_log_async(
+        &self,
+        name: &str,
+        len: u64,
+        bytes: &[u8],
+    ) -> Result<(), rig_memory::LogWriteError> {
+        self.inner.replace_log_async(name, len, bytes).await
+    }
+
+    async fn read_file_async(&self, name: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.read_file_async(name).await
+    }
+
+    async fn write_file_async(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            return self.inner.write_file_async(name, bytes).await;
+        }
+        Err(std::io::Error::other("the store refuses writes"))
+    }
+}
+
+#[tokio::test]
+async fn a_lost_finish_mark_does_not_fail_the_swarm_run() {
+    let store = RefusesLaterWrites::default();
+    let (solo, _) = agent("solo", vec![MockTurn::text("done")]);
+    let swarm = Swarm::builder()
+        .agent(solo)
+        .checkpoints(store.clone())
+        .build()
+        .unwrap();
+
+    let run = swarm.run_as("job-5", "Do it").await.unwrap();
+    assert_eq!(run.answer, "done");
+
+    // The mark was refused, so the checkpoint still shows the run unfinished.
+    let saved = saved_swarm(&store, "job-5").await;
+    assert_eq!(saved.get("finished"), Some(&serde_json::Value::Bool(false)));
+}
+
+/// The swarm checkpoint saved under `run_id` in `store`.
+async fn saved_swarm(store: &impl AsyncStore, run_id: &str) -> serde_json::Value {
+    let bytes = store
+        .read_file_async(&format!("rig-multiagent/swarm/{run_id}.json"))
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn a_lost_end_save_does_not_fail_the_graph_run() {
+    let store = RefusesLaterWrites::default();
+    let (only, runs) = counted("done", 0);
+    let graph = Graph::builder()
+        .node("only", only)
+        .checkpoints(store)
+        .build()
+        .unwrap();
+
+    let run = graph.run_as("job-6", "Task").await.unwrap();
+    assert_eq!(run.answer(), "done");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
