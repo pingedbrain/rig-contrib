@@ -1000,17 +1000,18 @@ async fn latest_and_duplicate_record_the_retrieval_duration_with_spec_buckets() 
             SPEC_BUCKETS.to_vec(),
             "{semconv:?}"
         );
-        // No generic duration for retrieval in the current names.
+        let generic = find(
+            &all,
+            GENERIC_DURATION,
+            &[("gen_ai.operation.name", "retrieval")],
+        );
         if semconv == GenAiSemconv::Latest {
-            assert!(
-                find(
-                    &all,
-                    GENERIC_DURATION,
-                    &[("gen_ai.operation.name", "retrieval")]
-                )
-                .is_empty(),
-                "{all:#?}"
-            );
+            // No generic duration for retrieval in the current names.
+            assert!(generic.is_empty(), "{all:#?}");
+        } else {
+            // Duplicate keeps the legacy generic duration, which still counts
+            // the two retrievals.
+            assert_eq!(generic.iter().map(|p| p.value).sum::<u64>(), 2, "{all:#?}");
         }
     }
 }

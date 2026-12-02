@@ -34,8 +34,9 @@ const DURATION_BUCKETS: [f64; 14] = [
 ];
 
 /// Bucket boundaries the GenAI semantic conventions advise for
-/// `gen_ai.client.inference.duration`, `gen_ai.client.embeddings.duration`
-/// and `gen_ai.client.operation.duration`, in seconds.
+/// `gen_ai.client.inference.duration`, `gen_ai.client.embeddings.duration`,
+/// `gen_ai.retrieval.duration` and `gen_ai.client.operation.duration`, in
+/// seconds.
 const SPEC_DURATION_BUCKETS: [f64; 12] = [
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
@@ -78,8 +79,8 @@ pub enum GenAiSemconv {
     /// `gen_ai.client.operation.duration` stays for operations with no
     /// dedicated name (`rerank`, `transcription`, `image_generation`,
     /// `audio_generation`), as the semantic conventions keep it for those, and
-    /// records them with the current buckets. No legacy token histogram is
-    /// recorded.
+    /// records them with the current buckets. Retrieval records
+    /// `gen_ai.retrieval.duration`. No legacy token histogram is recorded.
     Latest,
     /// Both the legacy and the current names, so dashboards can move without a
     /// gap. Costs roughly twice the GenAI metric series. Given together with
@@ -186,7 +187,7 @@ impl LatestMetrics {
                 .f64_histogram("gen_ai.retrieval.duration")
                 .with_unit("s")
                 .with_description(
-                    "The duration of a retrieval operation - an execution of a framework retrieval pipeline that returns documents relevant to a query",
+                    "The duration of a retrieval operation - an execution of a framework retrieval pipeline that returns documents relevant to a query.",
                 )
                 .with_boundaries(SPEC_DURATION_BUCKETS.to_vec())
                 .build(),
