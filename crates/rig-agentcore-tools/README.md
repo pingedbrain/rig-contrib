@@ -48,8 +48,15 @@ Both return the same JSON: `stdout`, `stderr`, `exit_code` (when AWS reports one
 - **Session timeout:** AWS takes whole seconds from 1 to 28,800 (8 hours). A fraction
   rounds up. Any other value is rejected before the session starts, with a message
   saying the range. The default is 900 seconds.
-- **Builder:** `identifier`, `session_timeout`, `max_output_chars`, `name`, and
-  `record_content` (off by default; puts code and output on the tracing spans).
+- **Timeouts:** each AWS call (start, stop, and sending a run) is abandoned after
+  `aws_call_timeout` (30 seconds by default). A run that does not finish within
+  `execution_timeout` (300 seconds by default) fails with a timeout error, and the session
+  keeps running. `close()` waits at most for a run in progress, so it waits at most
+  `execution_timeout`. A start that times out may still have started a session on AWS;
+  that session ends at its own timeout.
+- **Builder:** `identifier`, `session_timeout`, `max_output_chars`, `aws_call_timeout`,
+  `execution_timeout`, `name`, and `record_content` (off by default; puts code and output
+  on the tracing spans).
   `CodeInterpreter::new(&SdkConfig)` takes an AWS configuration you load yourself.
 
 ## Browser
@@ -130,8 +137,10 @@ has gone from the page gives a "no longer on the page" message. The snapshot is 
   guarantee. Limit what the agent can reach with `allow_hosts`, and do not give the browser
   tools to an agent that also holds sensitive tools without a human in the loop.
 - **URL policy is not a hard boundary.** It refuses non-http(s) schemes, URLs with
-  credentials, `localhost`, and IP-literal private, loopback, link-local, CGNAT and
-  multicast addresses (including the instance metadata address). It checks the URL before a
+  credentials, `localhost`, and IP-literal addresses in reserved, private, loopback,
+  link-local, CGNAT, multicast, documentation and benchmarking ranges, including NAT64 and
+  6to4 forms of those addresses (and the instance metadata address). The ranges match
+  `rig-web`'s guard. It checks the URL before a
   navigate request is sent. Redirects are not checked before they are followed: the browser
   follows them, and the final URL is checked after the page has loaded. If that URL is outside
   the policy, the browser goes to `about:blank` and the tool returns an error. The request

@@ -29,7 +29,7 @@ use tracing::Instrument;
 use url::{Host, Url};
 
 use crate::cdp::Cdp;
-use crate::error::{BoxError, BrowserError};
+use crate::error::{BoxError, BrowserError, text_error};
 use crate::interpreter::{MAX_SESSION_TIMEOUT_SECONDS, is_session_gone};
 use crate::json::field;
 use crate::snapshot::{parse_ref, render};
@@ -142,25 +142,55 @@ struct Active {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let Some(active) = self.active.get_mut().take() else {
-            return;
-        };
-        // Best effort: without a runtime, the session timeout ends it.
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let client = self.client.clone();
-        handle.spawn(async move {
-            let stopped = client
-                .stop_browser_session()
-                .browser_identifier(active.identifier)
-                .session_id(active.session_id)
-                .send()
-                .await;
-            if stopped.is_err() {
-                tracing::debug!("best-effort stop of a browser session failed");
-            }
-        });
+        if let Some(active) = self.active.get_mut().take() {
+            stop_detached(self.client.clone(), active.identifier, active.session_id);
+        }
+    }
+}
+
+/// Stops a session on a spawned task. Without a runtime, the session timeout ends it.
+fn stop_detached(client: Client, identifier: String, session_id: String) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let stopped = client
+            .stop_browser_session()
+            .browser_identifier(identifier)
+            .session_id(session_id)
+            .send()
+            .await;
+        if stopped.is_err() {
+            tracing::debug!("best-effort stop of a browser session failed");
+        }
+    });
+}
+
+/// Stops a session that `start` created, unless the start is disarmed first.
+/// It covers a `start` future dropped while it connects, which would otherwise
+/// leave a billed session that nothing records.
+struct PendingStop {
+    client: Client,
+    identifier: String,
+    session_id: String,
+    armed: bool,
+}
+
+impl PendingStop {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingStop {
+    fn drop(&mut self) {
+        if self.armed {
+            stop_detached(
+                self.client.clone(),
+                self.identifier.clone(),
+                self.session_id.clone(),
+            );
+        }
     }
 }
 
@@ -685,7 +715,15 @@ impl Browser {
             cdp: None,
             refs: HashSet::new(),
         };
-        match self.connect(&active.endpoint).await {
+        let pending = PendingStop {
+            client: self.session.client.clone(),
+            identifier: active.identifier.clone(),
+            session_id: active.session_id.clone(),
+            armed: true,
+        };
+        let connected = self.connect(&active.endpoint).await;
+        pending.disarm();
+        match connected {
             Ok(cdp) => {
                 active.cdp = Some(cdp);
                 Ok(active)
@@ -989,11 +1027,17 @@ fn check_ref(refs: &HashSet<i64>, id: i64) -> Result<(), BrowserError> {
 }
 
 /// A DOM call on a ref fails when the node is gone: report it as a stale ref.
+/// Other protocol errors, such as a reply that never came, keep their message.
 fn stale(error: BrowserError) -> BrowserError {
     match error {
-        BrowserError::Protocol(_) => BrowserError::StaleRef,
+        BrowserError::Protocol(text) if is_missing_node(&text) => BrowserError::StaleRef,
         other => other,
     }
+}
+
+/// The CDP messages for a node id that is no longer in the document.
+fn is_missing_node(text: &str) -> bool {
+    text.contains("with given id") || text.contains("does not belong to the document")
 }
 
 /// The session timeout in whole seconds, as AWS takes it. Fractions round up.
@@ -1062,10 +1106,6 @@ where
     Box::new(error)
 }
 
-fn text_error(message: &str) -> BoxError {
-    Box::new(std::io::Error::other(message.to_owned()))
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
@@ -1074,7 +1114,16 @@ mod tests {
     use aws_credential_types::Credentials;
     use url::Url;
 
-    use super::{BrowserError, session_seconds, sign_upgrade};
+    use super::{BrowserError, session_seconds, sign_upgrade, stale};
+
+    #[test]
+    fn only_a_missing_node_is_a_stale_ref() {
+        let missing = BrowserError::Protocol("DOM.resolveNode: No node with given id found".into());
+        assert!(matches!(stale(missing), BrowserError::StaleRef));
+        // A reply that never came says nothing about the element.
+        let silent = BrowserError::Protocol("DOM.resolveNode did not answer in time".into());
+        assert!(matches!(stale(silent), BrowserError::Protocol(_)));
+    }
 
     #[test]
     fn timeouts_round_up_and_stay_in_range() {

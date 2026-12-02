@@ -67,6 +67,11 @@ fn status_reply(status: &str) -> Reply {
 
 /// A browser whose AWS calls are answered by `replies`, in order, with no retries.
 fn browser(replies: Vec<Reply>) -> Browser {
+    browser_with_replay(replies).0
+}
+
+/// Like [`browser`], and also returns the replay client, to read the requests it got.
+fn browser_with_replay(replies: Vec<Reply>) -> (Browser, StaticReplayClient) {
     let events = replies
         .into_iter()
         .map(|(status, error_type, body)| {
@@ -82,6 +87,7 @@ fn browser(replies: Vec<Reply>) -> Browser {
             ReplayEvent::new(request, response)
         })
         .collect();
+    let replay = StaticReplayClient::new(events);
     let config = SdkConfig::builder()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new("us-east-1"))
@@ -92,10 +98,10 @@ fn browser(replies: Vec<Reply>) -> Browser {
             None,
             "test",
         )))
-        .http_client(StaticReplayClient::new(events))
+        .http_client(replay.clone())
         .retry_config(aws_config::retry::RetryConfig::disabled())
         .build();
-    Browser::new(&config)
+    (Browser::new(&config), replay)
 }
 
 /// What the fake browser received.
@@ -860,4 +866,37 @@ async fn a_dropped_socket_on_a_live_session_reconnects_and_asks_for_a_snapshot()
         .expect("the reconnected page answers");
     assert_eq!(again.url, "https://example.com/");
     browser.close().await.expect("close");
+}
+
+/// Dropping `snapshot` while the session connects stops the session AWS started.
+#[tokio::test]
+async fn a_start_dropped_mid_connect_stops_the_session() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = silent.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let (browser, replay) = browser_with_replay(vec![start_reply(port, "sess-20"), stop_reply()]);
+    let cancelled = tokio::time::timeout(Duration::from_millis(300), browser.snapshot()).await;
+    assert!(cancelled.is_err(), "the connect should still be pending");
+
+    // The stop runs on a spawned task after the drop; wait for it to be sent.
+    let mut stopped = false;
+    for _ in 0..100 {
+        stopped = replay
+            .actual_requests()
+            .any(|request| request.uri().to_string().contains("/sessions/stop"));
+        if stopped {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        stopped,
+        "the session started by the dropped call was not stopped"
+    );
+    assert!(browser.session_id().await.is_none());
 }
