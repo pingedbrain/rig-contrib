@@ -195,7 +195,8 @@ impl GraphBuilder {
     /// node finishes, or at the end of the run, is logged at `warn` and the
     /// run goes on; a resumed run then runs those nodes again. A tool result
     /// that cannot be journaled is logged the same way, and its tool may run
-    /// again on resume.
+    /// again on resume. An agent node whose journal cannot be loaded fails as
+    /// a [`GraphFailure::Node`], and the other branches keep running.
     pub fn checkpoints(
         mut self,
         store: impl rig_memory::AsyncStore + WasmCompatSend + WasmCompatSync + 'static,
@@ -1018,11 +1019,10 @@ impl Graph {
                         let saved = snapshot(
                             &state, &usage, &last, counted, &remaining, &finished, &failures,
                         );
-                        if let Err(error) = checkpoints.save(id, &saved).await {
+                        if checkpoints.save(id, &saved).await.is_err() {
                             tracing::warn!(
                                 kind = "checkpoint",
-                                error = %error,
-                                "could not save a finished graph node; the run goes on"
+                                "could not save a finished graph node"
                             );
                         }
                     }
@@ -1046,12 +1046,8 @@ impl Graph {
         {
             // Finished, or the failed nodes to run again next time.
             let saved = snapshot(&state, &usage, &last, executions, &[], &[], &failures);
-            if let Err(error) = checkpoints.save(id, &saved).await {
-                tracing::warn!(
-                    kind = "checkpoint",
-                    error = %error,
-                    "could not save the graph run's end; the run goes on"
-                );
+            if checkpoints.save(id, &saved).await.is_err() {
+                tracing::warn!(kind = "checkpoint", "could not save the graph run's end");
             }
         }
         let run = GraphRun {

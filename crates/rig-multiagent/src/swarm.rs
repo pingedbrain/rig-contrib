@@ -198,15 +198,18 @@ impl SwarmBuilder {
     }
 
     /// Check the agents and give each one the handoff tool, and the
-    /// `ask_human` tool when questions are allowed.
+    /// `ask_human` tool when questions are allowed. The handoff tool is added
+    /// only when there is more than one agent.
     ///
     /// The tools are added to the agents passed in, not to copies: an agent's
     /// tool set is shared with its clones, so the caller's agents change too.
     /// Tools are never removed. Building a second swarm from the same agents
     /// adds the tools again, which replaces the registration of the same name
     /// and logs a warning. So an agent keeps `ask_human` from an earlier swarm
-    /// that allowed questions, and a single-agent swarm, which adds no handoff
-    /// tool, leaves the one an earlier swarm added in place.
+    /// that allowed questions, and a single-agent swarm leaves the handoff tool
+    /// an earlier swarm added in place. That stale tool stays offered in a
+    /// later standalone run, where a call fails because the tool works only
+    /// during a swarm run.
     pub fn build(self) -> Result<Swarm, BuildError> {
         if self.agents.is_empty() {
             return Err(BuildError::Empty);
@@ -808,11 +811,10 @@ impl Swarm {
                         // next run_as then repeats the last turn.
                         let saved =
                             snapshot(&trail, &member.name, &message, Some(response.output()));
-                        if let Err(error) = checkpoints.save(id, &saved).await {
+                        if checkpoints.save(id, &saved).await.is_err() {
                             tracing::warn!(
                                 kind = "checkpoint",
-                                error = %error,
-                                "could not mark the swarm run finished; the run goes on"
+                                "could not mark the swarm run finished"
                             );
                         }
                     }

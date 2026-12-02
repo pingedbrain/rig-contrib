@@ -574,8 +574,8 @@ fn an_agent_reused_across_swarms_keeps_the_first_swarms_tools() {
     before.sort();
     assert_eq!(before, [ASK_TOOL, HANDOFF_TOOL]);
 
-    // Building again adds the same tools under the same names: nothing doubles,
-    // and the question tool from the first swarm stays.
+    // Building again adds the same tools under the same names, and the
+    // question tool from the first swarm stays.
     let _plain = Swarm::builder()
         .agent(researcher.clone())
         .agent(writer.clone())
@@ -584,4 +584,11 @@ fn an_agent_reused_across_swarms_keeps_the_first_swarms_tools() {
     let mut after = tools(&researcher);
     after.sort();
     assert_eq!(after, [ASK_TOOL, HANDOFF_TOOL]);
+
+    // A single-agent swarm adds no handoff tool, and the one from the earlier
+    // swarm is still offered to the agent.
+    let _alone = Swarm::builder().agent(researcher.clone()).build().unwrap();
+    let mut alone = tools(&researcher);
+    alone.sort();
+    assert_eq!(alone, [ASK_TOOL, HANDOFF_TOOL]);
 }

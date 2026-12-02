@@ -273,7 +273,7 @@ fn release(dir: &std::path::Path) -> (Graph, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
-async fn a_question_outlives_the_process_that_asked_it() {
+async fn a_resumed_run_asks_a_waiting_question_again() {
     let dir = tempfile::tempdir().unwrap();
 
     // The process stops while the question waits for a person.
@@ -394,16 +394,18 @@ async fn a_lost_finish_mark_does_not_fail_the_swarm_run() {
     let run = swarm.run_as("job-5", "Do it").await.unwrap();
     assert_eq!(run.answer, "done");
 
-    let saved = store
-        .read_file_async("rig-multiagent/swarm/job-5.json")
+    // The mark was refused, so the checkpoint still shows the run unfinished.
+    let saved = saved_swarm(&store, "job-5").await;
+    assert_eq!(saved.get("finished"), Some(&serde_json::Value::Bool(false)));
+}
+
+/// The swarm checkpoint saved under `run_id` in `store`.
+async fn saved_swarm(store: &impl AsyncStore, run_id: &str) -> serde_json::Value {
+    let bytes = store
+        .read_file_async(&format!("rig-multiagent/swarm/{run_id}.json"))
         .await
         .unwrap();
-    let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    assert_ne!(
-        saved.get("finished"),
-        Some(&serde_json::Value::Bool(true)),
-        "the mark was refused, so the checkpoint still shows the turn running"
-    );
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 #[tokio::test]

@@ -4,16 +4,22 @@ Versions follow Rig's: rig-multiagent 0.47.x works with Rig 0.47.
 
 ## Unreleased
 
-- Docs: a checkpoint write that fails is logged at `warn` with the store's error, and
-  the run goes on. The 0.47 entry saying such a failure fails the run was wrong. Only a
-  save before a swarm turn or a graph batch, and a failed load, end the run. Behaviour
-  is unchanged; the policy is listed for 0.48.
-- Docs: `SwarmBuilder::build` adds the handoff and `ask_human` tools to the agents
-  passed in, in place. An agent reused in another swarm keeps the tools of the first.
+- Docs: the 0.47.0 entry says a checkpoint that cannot be written fails the run. That
+  holds only for the save before a swarm turn or graph batch and for a failed load. A
+  failed save after a node or swarm finish, the graph end save and a journal write are
+  logged at `warn` and the run goes on. The 0.48 policy for other writes is open (#98).
+  No behaviour changed.
+- Docs: `SwarmBuilder::build` adds the handoff tool only with more than one agent, and
+  `ask_human` when questions are allowed. It adds them to the agents passed in, in place.
+  An agent reused in another swarm keeps the tools of the first, and a handoff tool
+  stays offered in a later standalone run.
+- Docs: a graph agent node whose journal cannot be loaded fails as a node failure, not a
+  checkpoint failure; the other branches keep running.
 - Docs: the README no longer says resuming after a restart is unsupported. A question
   waiting in memory is asked again by a resumed run.
-- Tests: a run whose checkpoint save fails after it started still returns its answer;
-  an agent reused across two swarms keeps the tools of the first.
+- Tests: a run whose finished mark or graph end save fails still returns its answer; an
+  agent reused across two swarms keeps the tools of the first, and a single-agent swarm
+  keeps the handoff tool an earlier swarm added.
 
 ## 0.47.11 (2026-12-01)
 
