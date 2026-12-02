@@ -109,6 +109,12 @@ Errors:
 The provider's own error text is never sent to the client. Each error code has a fixed
 message.
 
+A backend tool call that has started when a run ends with `RUN_ERROR` or a cancelled
+`RUN_FINISHED` gets its `TOOL_CALL_START`, `TOOL_CALL_ARGS` and `TOOL_CALL_END`, but no
+`TOOL_CALL_RESULT`. The AG-UI 1.0 docs do not require a result for a call, and the
+`@ag-ui/client` verifier only rejects a run end while a call is still open (started, not
+ended).
+
 The cancelled outcome has the shape `{"type": "cancelled"}`. The protocol's schema defines
 it as `RunFinishedCancelledOutcomeSchema` in `sdks/typescript/packages/core/src/generated/schemas.ts`
 of [ag-ui-protocol/ag-ui](https://github.com/ag-ui-protocol/ag-ui). The interop job checks the
