@@ -121,10 +121,11 @@ impl Experiment {
     /// that takes longer fails and the other trials carry on: a target makes
     /// a trial with the error `timed out after <n>s`, and an evaluator gives
     /// a failed score labelled `error`. The limit applies per call, so a trial
-    /// with `n` evaluators can take up to `n + 1` times `limit`. The turns of
-    /// one multi-turn case share one limit. A timed-out judge's token usage is
-    /// dropped. A limit too large for the clock is no limit. Needs a running
-    /// tokio runtime. Off unless set.
+    /// with `n` evaluators can take up to `n + 1` times `limit`. An agent
+    /// target keeps the turns it completed, as a failed turn does. The turns
+    /// of one multi-turn case share one limit. A timed-out judge's token usage
+    /// is dropped. A limit too large for the clock is no limit. Needs a
+    /// running tokio runtime. Off unless set.
     #[must_use]
     pub fn trial_timeout(mut self, limit: Duration) -> Self {
         self.trial_timeout = Some(limit);
@@ -169,9 +170,9 @@ impl Experiment {
         // Every sink runs, so one failing sink does not cost the others their
         // output. The first error is returned; later ones are logged.
         let mut first = None;
-        for sink in &self.sinks {
+        for (position, sink) in self.sinks.iter().enumerate() {
             if let Err(error) = sink.record(&report).await {
-                tracing::error!(error = %error, "a sink failed");
+                tracing::error!(sink = position, error = %error, "a sink failed");
                 first.get_or_insert(error);
             }
         }

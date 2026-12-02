@@ -8,7 +8,7 @@ use std::time::Duration;
 use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_evals::{
     Case, Dataset, EvalError, Evaluator, Experiment, ExperimentError, JsonFile, JunitFile, Score,
-    TargetError, Trial, evaluators, target_fn,
+    SinkError, TargetError, Trial, evaluators, target_fn,
 };
 
 fn cases(n: usize) -> Dataset {
@@ -264,7 +264,15 @@ async fn a_failing_sink_does_not_stop_the_sinks_after_it() {
         .await
         .expect_err("the first sink's directory is a file");
 
-    assert!(matches!(error, ExperimentError::Sink { .. }), "{error}");
+    let ExperimentError::Sink { source, report } = error else {
+        panic!("a sink error: {error}");
+    };
+    // The first failure is the one returned; the JUnit sink's success does not hide it.
+    assert!(
+        matches!(&source, SinkError::Write { path, .. } if *path == blocker.join("report.json")),
+        "{source}"
+    );
+    assert_eq!(report.trials.len(), 1);
     assert!(junit.exists(), "the JUnit sink ran after the failure");
 }
 

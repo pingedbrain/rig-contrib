@@ -33,6 +33,7 @@ fn the_runtime_id_is_the_last_arn_segment() {
 
 #[test]
 fn the_query_filters_on_the_session() {
+    // The row limit is the Logs Insights default, 10,000.
     assert_eq!(
         spans_query("rig-evals-1"),
         "fields @timestamp, @message \
@@ -396,10 +397,18 @@ async fn a_query_still_running_at_its_budget_is_stopped() {
         matches!(&error, AgentCoreError::QueryTimeout { session_id, .. } if session_id == "session-1"),
         "{error:?}"
     );
-    let targets: Vec<&str> = replay
+    let calls: Vec<(String, String)> = replay
         .actual_requests()
-        .filter_map(|request| request.headers().get("x-amz-target"))
+        .map(|request| {
+            let target = request.headers().get("x-amz-target").unwrap_or_default();
+            let body = request.body().bytes().unwrap_or_default();
+            (
+                target.to_owned(),
+                String::from_utf8_lossy(body).into_owned(),
+            )
+        })
         .collect();
+    let targets: Vec<&str> = calls.iter().map(|(target, _)| target.as_str()).collect();
     assert_eq!(
         targets,
         [
@@ -408,6 +417,41 @@ async fn a_query_still_running_at_its_budget_is_stopped() {
             "Logs_20140328.StopQuery",
         ]
     );
+    let stop = calls
+        .get(2)
+        .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok());
+    assert_eq!(
+        stop.and_then(|stop| stop.get("queryId").cloned()),
+        Some(json!("q"))
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_query_keeps_the_spans_already_read() {
+    let invocation = r#"{"status":"Complete","results":[[{"field":"@message","value":"{\"name\":\"invoke_agent rig\"}"}]]}"#;
+    let (agentcore, _replay) = replay_logs(vec![
+        logs_call("StartQuery", r#"{"queryId":"q"}"#),
+        logs_call("GetQueryResults", invocation),
+        logs_call("StartQuery", r#"{"queryId":"r"}"#),
+        logs_call("GetQueryResults", r#"{"status":"Running","results":[]}"#),
+        logs_call("StopQuery", r#"{"success":true}"#),
+    ]);
+
+    // The first query has one invocation but no settled count yet; the
+    // second runs out of budget, so the first one's spans are the result.
+    let spans = agentcore
+        .spans(
+            "session-1",
+            "/aws/bedrock-agentcore/runtimes/agent-AbC123xyz-DEFAULT",
+            UNIX_EPOCH,
+            1,
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+        )
+        .await
+        .expect("the spans read so far");
+
+    assert_eq!(spans.len(), 1);
 }
 
 #[tokio::test]
