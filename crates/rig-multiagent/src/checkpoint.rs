@@ -311,10 +311,11 @@ impl AgentHook for Journal {
             checkpoints,
             run_id,
         } = &self.0.saving;
-        if checkpoints.save(run_id, &entries).await.is_err() {
+        if let Err(error) = checkpoints.save(run_id, &entries).await {
             tracing::warn!(
                 kind = "checkpoint",
-                "could not record a tool result in the journal"
+                error = %error,
+                "could not record a tool result in the journal; the run goes on"
             );
         }
         OutcomeAction::proceed()

@@ -183,6 +183,12 @@ impl SwarmBuilder {
     /// Keep the progress of runs started with [`run_as`](Swarm::run_as) or
     /// [`stream_as`](Swarm::stream_as) in `store` (any rig-memory store: a
     /// `DirStore`, a database), so a run that stopped resumes where it was.
+    ///
+    /// A save before an agent's turn that fails, or a load that fails, ends
+    /// the run with [`SwarmFailure::Checkpoint`]. A save that marks the run
+    /// finished is logged at `warn` and the run goes on; a resumed run then
+    /// repeats the last turn. A tool result or answer that cannot be journaled
+    /// is logged the same way, and its tool may run again on resume.
     pub fn checkpoints(
         mut self,
         store: impl rig_memory::AsyncStore + WasmCompatSend + WasmCompatSync + 'static,
@@ -191,7 +197,16 @@ impl SwarmBuilder {
         self
     }
 
-    /// Check the agents and give each one the handoff tool.
+    /// Check the agents and give each one the handoff tool, and the
+    /// `ask_human` tool when questions are allowed.
+    ///
+    /// The tools are added to the agents passed in, not to copies: an agent's
+    /// tool set is shared with its clones, so the caller's agents change too.
+    /// Tools are never removed. Building a second swarm from the same agents
+    /// adds the tools again, which replaces the registration of the same name
+    /// and logs a warning. So an agent keeps `ask_human` from an earlier swarm
+    /// that allowed questions, and a single-agent swarm, which adds no handoff
+    /// tool, leaves the one an earlier swarm added in place.
     pub fn build(self) -> Result<Swarm, BuildError> {
         if self.agents.is_empty() {
             return Err(BuildError::Empty);
@@ -220,6 +235,7 @@ impl SwarmBuilder {
                 .ok_or_else(|| BuildError::UnknownName(name.clone()))?,
         }
         .clone();
+        // Shared with the caller's clones of each agent; see `build`.
         for member in &members {
             if members.len() > 1 {
                 member.agent.tool_server_handle().add_tool(HandoffTool);
@@ -792,10 +808,11 @@ impl Swarm {
                         // next run_as then repeats the last turn.
                         let saved =
                             snapshot(&trail, &member.name, &message, Some(response.output()));
-                        if checkpoints.save(id, &saved).await.is_err() {
+                        if let Err(error) = checkpoints.save(id, &saved).await {
                             tracing::warn!(
                                 kind = "checkpoint",
-                                "could not mark the swarm run finished"
+                                error = %error,
+                                "could not mark the swarm run finished; the run goes on"
                             );
                         }
                     }

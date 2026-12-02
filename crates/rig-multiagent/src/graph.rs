@@ -189,6 +189,13 @@ impl GraphBuilder {
     /// Keep the progress of runs started with [`run_as`](Graph::run_as) or
     /// [`stream_as`](Graph::stream_as) in `store` (any rig-memory store: a
     /// `DirStore`, a database), so a run that stopped resumes where it was.
+    ///
+    /// A save that fails before a batch of nodes starts, or a load that
+    /// fails, ends the run with [`GraphFailure::Checkpoint`]. A save after a
+    /// node finishes, or at the end of the run, is logged at `warn` and the
+    /// run goes on; a resumed run then runs those nodes again. A tool result
+    /// that cannot be journaled is logged the same way, and its tool may run
+    /// again on resume.
     pub fn checkpoints(
         mut self,
         store: impl rig_memory::AsyncStore + WasmCompatSend + WasmCompatSync + 'static,
@@ -1011,10 +1018,11 @@ impl Graph {
                         let saved = snapshot(
                             &state, &usage, &last, counted, &remaining, &finished, &failures,
                         );
-                        if checkpoints.save(id, &saved).await.is_err() {
+                        if let Err(error) = checkpoints.save(id, &saved).await {
                             tracing::warn!(
                                 kind = "checkpoint",
-                                "could not save a finished graph node"
+                                error = %error,
+                                "could not save a finished graph node; the run goes on"
                             );
                         }
                     }
@@ -1038,8 +1046,12 @@ impl Graph {
         {
             // Finished, or the failed nodes to run again next time.
             let saved = snapshot(&state, &usage, &last, executions, &[], &[], &failures);
-            if checkpoints.save(id, &saved).await.is_err() {
-                tracing::warn!(kind = "checkpoint", "could not save the graph run's end");
+            if let Err(error) = checkpoints.save(id, &saved).await {
+                tracing::warn!(
+                    kind = "checkpoint",
+                    error = %error,
+                    "could not save the graph run's end; the run goes on"
+                );
             }
         }
         let run = GraphRun {

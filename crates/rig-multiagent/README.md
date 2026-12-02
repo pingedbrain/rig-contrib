@@ -213,7 +213,8 @@ async fn approve(graph: Graph) {
 - Questions from a swarm or graph nested in a graph come out of the outer run, named by
   where they came from (`team/planner`).
 
-A run waits in memory for its answers; resuming a run after a restart is not supported.
+A question waits in memory for its answer, in the process that asked it. A run resumed
+after a restart asks the question again (see [Resuming runs](#resuming-runs)).
 
 ## Resuming runs
 
@@ -254,6 +255,12 @@ async fn resume(graph_builder: rig_multiagent::GraphBuilder) -> Result<(), Box<d
   the node runs again, it resumes where it was rather than starting over.
 - The time a run had counted carries over, so its timeouts still hold.
 - A streamed resumed run starts with a `Resumed` event.
+- **Write failures.** A save that fails before a swarm turn or a graph batch starts, or
+  a load that fails, ends the run with a `Checkpoint` failure. A save that fails after
+  a node finishes, at the end of a graph run, when a swarm run is marked finished, or
+  when a tool result is journaled is logged at `warn` (with the store's error) and the
+  run goes on. The cost: a lost save repeats work on resume, and a lost journal entry
+  can run its tool again.
 
 What still repeats: the model calls of a turn or node that was cut short (their
 replies can differ, which is why a different tool call runs), and a tool call that was

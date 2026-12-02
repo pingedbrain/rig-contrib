@@ -2,6 +2,19 @@
 
 Versions follow Rig's: rig-multiagent 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Docs: a checkpoint write that fails is logged at `warn` with the store's error, and
+  the run goes on. The 0.47 entry saying such a failure fails the run was wrong. Only a
+  save before a swarm turn or a graph batch, and a failed load, end the run. Behaviour
+  is unchanged; the policy is listed for 0.48.
+- Docs: `SwarmBuilder::build` adds the handoff and `ask_human` tools to the agents
+  passed in, in place. An agent reused in another swarm keeps the tools of the first.
+- Docs: the README no longer says resuming after a restart is unsupported. A question
+  waiting in memory is asked again by a resumed run.
+- Tests: a run whose checkpoint save fails after it started still returns its answer;
+  an agent reused across two swarms keeps the tools of the first.
+
 ## 0.47.11 (2026-12-01)
 
 - No changes; released with the other crates.

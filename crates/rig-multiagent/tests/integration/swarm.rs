@@ -5,7 +5,7 @@ use rig_agent::{Agent, AgentBuilder};
 use rig_core::completion::{CompletionRequest, Usage};
 use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use rig_core::tool::{Tool, ToolContext};
-use rig_multiagent::{BuildError, HANDOFF_TOOL, Swarm, SwarmFailure};
+use rig_multiagent::{ASK_TOOL, BuildError, HANDOFF_TOOL, Swarm, SwarmFailure};
 use serde_json::{Value, json};
 
 /// A tool that answers with a fact the next model call can read.
@@ -553,4 +553,35 @@ async fn an_agent_that_never_answers_hits_the_agent_timeout() {
         matches!(&error.reason, SwarmFailure::Timeout { agent } if agent == "stuck"),
         "{error:?}"
     );
+}
+
+#[test]
+fn an_agent_reused_across_swarms_keeps_the_first_swarms_tools() {
+    let (researcher, _) = agent("researcher", "Looks things up.", vec![]);
+    let (writer, _) = agent("writer", "Writes the answer.", vec![]);
+    let tools = |agent: &Agent| {
+        let catalog = agent.tool_server_handle().snapshot();
+        catalog.names().map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let _asking = Swarm::builder()
+        .agent(researcher.clone())
+        .agent(writer.clone())
+        .allow_questions()
+        .build()
+        .unwrap();
+    let mut before = tools(&researcher);
+    before.sort();
+    assert_eq!(before, [ASK_TOOL, HANDOFF_TOOL]);
+
+    // Building again adds the same tools under the same names: nothing doubles,
+    // and the question tool from the first swarm stays.
+    let _plain = Swarm::builder()
+        .agent(researcher.clone())
+        .agent(writer.clone())
+        .build()
+        .unwrap();
+    let mut after = tools(&researcher);
+    after.sort();
+    assert_eq!(after, [ASK_TOOL, HANDOFF_TOOL]);
 }
