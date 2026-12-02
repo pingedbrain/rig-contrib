@@ -98,7 +98,10 @@ async fn a_run_over_the_concurrency_limit_is_503_with_retry_after() -> anyhow::R
     ensure!(second.headers()["retry-after"] == "1", "Retry-After: 1");
 
     drop(release);
-    ensure!(first.await?? == 200, "the first run was served");
+    let first_status = tokio::time::timeout(RESPONSE_TIMEOUT, first)
+        .await
+        .context("the first run got no response")???;
+    ensure!(first_status == 200, "the first run was served");
     Ok(())
 }
 
