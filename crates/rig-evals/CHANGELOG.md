@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- AgentCore evaluator: the spans query, its start and its polling share the ingestion timeout. A query still running when it runs out is stopped (`StopQuery`) and fails with `QueryTimeout`. If the spans read before it already hold an agent invocation, those spans are used instead.
+- AgentCore evaluator: a `StartQuery` reply without a query id fails with `NoQueryId`.
+- AgentCore evaluator: the spans query limit goes from 500 to 10,000 rows, the Logs Insights default. A session over that loses its newest spans, with one warning per trial. Rows sharing the cut-off timestamp may be partly kept.
+- Experiment: every sink runs even when one fails; the first failure is returned.
+- Example: the scripted judge gives one verdict per case in the dataset.
+
 ## 0.47.11 (2026-12-01)
 
 - No changes; released with the other crates.

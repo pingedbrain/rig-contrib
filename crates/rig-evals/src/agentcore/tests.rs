@@ -33,12 +33,13 @@ fn the_runtime_id_is_the_last_arn_segment() {
 
 #[test]
 fn the_query_filters_on_the_session() {
+    // The row limit is the Logs Insights default, 10,000.
     assert_eq!(
         spans_query("rig-evals-1"),
         "fields @timestamp, @message \
          | filter ispresent(scope.name) and ispresent(attributes.session.id) \
          | filter attributes.session.id = \"rig-evals-1\" \
-         | sort @timestamp asc | limit 500"
+         | sort @timestamp asc | limit 10000"
     );
     assert!(spans_query(r#"a"b"#).contains(r#"= "a\"b""#));
 }
@@ -329,34 +330,36 @@ async fn a_trial_needs_a_session_and_its_runtime() {
 /// AgentCore clients whose CloudWatch Logs answers are `answers` empty
 /// queries, one per poll: the session's spans never arrive.
 fn empty_logs(answers: usize) -> AgentCore {
-    let events: Vec<ReplayEvent> = (0..answers)
+    let events = (0..answers)
         .flat_map(|_| {
             [
-                ReplayEvent::new(
-                    http::Request::post("https://logs.us-east-1.amazonaws.com/")
-                        .header("x-amz-target", "Logs_20140328.StartQuery")
-                        .body(SdkBody::empty())
-                        .expect("a request"),
-                    http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/x-amz-json-1.1")
-                        .body(SdkBody::from(r#"{"queryId":"q"}"#))
-                        .expect("a response"),
-                ),
-                ReplayEvent::new(
-                    http::Request::post("https://logs.us-east-1.amazonaws.com/")
-                        .header("x-amz-target", "Logs_20140328.GetQueryResults")
-                        .body(SdkBody::empty())
-                        .expect("a request"),
-                    http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/x-amz-json-1.1")
-                        .body(SdkBody::from(r#"{"status":"Complete","results":[]}"#))
-                        .expect("a response"),
-                ),
+                logs_call("StartQuery", r#"{"queryId":"q"}"#),
+                logs_call("GetQueryResults", r#"{"status":"Complete","results":[]}"#),
             ]
         })
         .collect();
+    replay_logs(events).0
+}
+
+/// One CloudWatch Logs call answered with `reply`.
+fn logs_call(operation: &str, reply: &str) -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::post("https://logs.us-east-1.amazonaws.com/")
+            .header("x-amz-target", format!("Logs_20140328.{operation}"))
+            .body(SdkBody::empty())
+            .expect("a request"),
+        http::Response::builder()
+            .status(200)
+            .header("content-type", "application/x-amz-json-1.1")
+            .body(SdkBody::from(reply))
+            .expect("a response"),
+    )
+}
+
+/// AgentCore clients whose CloudWatch Logs calls get `events` in order, and
+/// the replay client to read the calls made back from.
+fn replay_logs(events: Vec<ReplayEvent>) -> (AgentCore, StaticReplayClient) {
+    let replay = StaticReplayClient::new(events);
     let config = SdkConfig::builder()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new("us-east-1"))
@@ -367,9 +370,88 @@ fn empty_logs(answers: usize) -> AgentCore {
             None,
             "test",
         )))
-        .http_client(StaticReplayClient::new(events))
+        .http_client(replay.clone())
         .build();
-    AgentCore::new(&config)
+    (AgentCore::new(&config), replay)
+}
+
+#[tokio::test]
+async fn a_query_still_running_at_its_budget_is_stopped() {
+    let (agentcore, replay) = replay_logs(vec![
+        logs_call("StartQuery", r#"{"queryId":"q"}"#),
+        logs_call("GetQueryResults", r#"{"status":"Running","results":[]}"#),
+        logs_call("StopQuery", r#"{"success":true}"#),
+    ]);
+
+    let error = agentcore
+        .query(
+            "session-1",
+            "/aws/bedrock-agentcore/runtimes/agent-AbC123xyz-DEFAULT",
+            UNIX_EPOCH,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, AgentCoreError::QueryTimeout { session_id, .. } if session_id == "session-1"),
+        "{error:?}"
+    );
+    let calls: Vec<(String, String)> = replay
+        .actual_requests()
+        .map(|request| {
+            let target = request.headers().get("x-amz-target").unwrap_or_default();
+            let body = request.body().bytes().unwrap_or_default();
+            (
+                target.to_owned(),
+                String::from_utf8_lossy(body).into_owned(),
+            )
+        })
+        .collect();
+    let targets: Vec<&str> = calls.iter().map(|(target, _)| target.as_str()).collect();
+    assert_eq!(
+        targets,
+        [
+            "Logs_20140328.StartQuery",
+            "Logs_20140328.GetQueryResults",
+            "Logs_20140328.StopQuery",
+        ]
+    );
+    let stop = calls
+        .get(2)
+        .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok());
+    assert_eq!(
+        stop.and_then(|stop| stop.get("queryId").cloned()),
+        Some(json!("q"))
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_query_keeps_the_spans_already_read() {
+    let invocation = r#"{"status":"Complete","results":[[{"field":"@message","value":"{\"name\":\"invoke_agent rig\"}"}]]}"#;
+    let (agentcore, _replay) = replay_logs(vec![
+        logs_call("StartQuery", r#"{"queryId":"q"}"#),
+        logs_call("GetQueryResults", invocation),
+        logs_call("StartQuery", r#"{"queryId":"r"}"#),
+        logs_call("GetQueryResults", r#"{"status":"Running","results":[]}"#),
+        logs_call("StopQuery", r#"{"success":true}"#),
+    ]);
+
+    // The first query has one invocation but no settled count yet; the
+    // second runs out of budget, so the first one's spans are the result.
+    let spans = agentcore
+        .spans(
+            "session-1",
+            "/aws/bedrock-agentcore/runtimes/agent-AbC123xyz-DEFAULT",
+            UNIX_EPOCH,
+            1,
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+        )
+        .await
+        .expect("the spans read so far");
+
+    assert_eq!(spans.len(), 1);
 }
 
 #[tokio::test]
