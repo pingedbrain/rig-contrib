@@ -509,8 +509,10 @@ mod tests {
         assert_eq!(html_title("<title></title>"), None);
     }
 
+    // htmd cannot be made to fail on real input; this covers the mapping helper
+    // that html_to_markdown calls on both branches.
     #[test]
-    fn conversion_failure_is_an_extract_error_not_empty_content() {
+    fn markdown_conversion_error_maps_to_extract() {
         let failed = std::io::Error::other("conversion failed");
         assert!(matches!(
             markdown_or_extract(Err(failed)),
