@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Log failed exports from the CloudWatch exporters (`aws_cloudwatch()`), as the OTLP exporters already do: a warning naming the signal and endpoint, at most once a minute per exporter.
-- Document the `aws` feature and `aws_cloudwatch()` in the README. Fix the README's bucket claim: the legacy names use the legacy buckets by default.
+- Document the `aws` feature and `aws_cloudwatch()` in the README. Fix the README's bucket claim: `gen_ai.client.operation.duration` uses the legacy duration buckets by default and the semantic conventions' duration buckets under `GenAiSemconv::Latest`; the token histograms use the semantic conventions' token buckets in both modes.
 
 ## 0.47.11 (2026-12-01)
 

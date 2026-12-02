@@ -63,13 +63,23 @@ const CHILD: &str = "RIG_OTEL_ENDPOINT_CHILD";
 /// Runs the test `case` in a child process with `OTEL_EXPORTER_OTLP_ENDPOINT`
 /// set to `endpoint`.
 fn run_child(case: &str, endpoint: &str) {
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", case])
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
         .env(CHILD, "1")
+        .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+        .env_remove("OTEL_SEMCONV_STABILITY_OPT_IN")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "{case} with {endpoint}: {status}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{case} with {endpoint}: {}",
+        output.status
+    );
+    // Guards against a renamed case passing by running no test at all.
+    assert!(stdout.contains("1 passed"), "{case} did not run: {stdout}");
 }
 
 #[test]

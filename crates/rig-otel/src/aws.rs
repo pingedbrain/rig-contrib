@@ -380,6 +380,12 @@ mod tests {
                 .all(|message| message.contains("OTLP traces export")),
             "{warned:?}"
         );
+        for secret in ["dummy-secret", "X-Amz", "Authorization"] {
+            assert!(
+                !warned.iter().any(|message| message.contains(secret)),
+                "a warning leaked {secret}: {warned:?}"
+            );
+        }
         assert!(
             flush_took < Duration::from_secs(2),
             "flush took {flush_took:?}"
