@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.12 (2026-12-02)
 
 - AgentCore evaluator: the spans query, its start and its polling share the ingestion timeout. A query still running when it runs out is stopped (`StopQuery`) and fails with `QueryTimeout`. If the spans read before it already hold an agent invocation, those spans are used instead.
 - AgentCore evaluator: a `StartQuery` reply without a query id fails with `NoQueryId`.

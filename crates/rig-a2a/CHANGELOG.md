@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.12 (2026-12-02)
 
 - `RemoteAgentBuilder` `Debug` output shows `<redacted>` in place of the bearer token.
 - The server accepts the `Bearer` scheme in any letter case, as RFC 9110 says. Calls that the server refused for a differently cased scheme now pass.

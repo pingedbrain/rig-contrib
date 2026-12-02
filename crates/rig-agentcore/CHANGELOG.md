@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.12 (2026-12-02)
 
 - Fixed: a `/ws` run no longer loses streamed text deltas when the client sends a ping during the run.
 - Docs: an `/invocations` stream that disconnects does not cancel its run, while `/ws` does. Changing it is tracked for 0.48 (#98).

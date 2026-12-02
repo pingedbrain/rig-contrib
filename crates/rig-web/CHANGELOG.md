@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-web 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.12 (2026-12-02)
 
 - Fixed: a failed HTML-to-Markdown conversion returns `WebError::Extract` instead of an empty page with status 200.
 - Fixed: `Client` errors map to `other`, and a missing search key maps to `provider`, instead of `network` and `invalid_args`.
