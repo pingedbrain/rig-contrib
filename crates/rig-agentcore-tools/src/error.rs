@@ -3,6 +3,11 @@
 /// A boxed error from the AWS SDK, kept as a source and never shown to the model.
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// A source error that is only a message, for a timeout or a refusal this crate detects itself.
+pub(crate) fn text_error(message: &str) -> BoxError {
+    Box::new(std::io::Error::other(message.to_owned()))
+}
+
 /// What went wrong with a code interpreter session.
 ///
 /// The tools send only the `Display` text to the model. The AWS error behind a
@@ -33,6 +38,13 @@ pub enum Error {
     /// Holds the rounded-up number of seconds that was rejected.
     #[error("the session timeout must be from 1 to 28800 seconds, got {0}")]
     Timeout(u64),
+    /// A builder setting is outside its range. The message names the setting.
+    #[error("{0}")]
+    InvalidInput(String),
+    /// The code did not finish within the execution timeout. The session keeps
+    /// running, so its files and variables stay until the next call or the end.
+    #[error("the code did not finish within {0:?}")]
+    ExecutionTimeout(std::time::Duration),
 }
 
 /// What went wrong with a browser session or one of its tools.

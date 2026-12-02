@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::Instrument;
 
-use crate::error::{BoxError, Error};
+use crate::error::{BoxError, Error, text_error};
 use crate::output::{ExecutionOutput, from_results};
 
 /// The system interpreter that AgentCore provides in every account and region.
@@ -24,6 +24,10 @@ pub const DEFAULT_IDENTIFIER: &str = "aws.codeinterpreter.v1";
 /// The longest session timeout AWS accepts, in seconds (8 hours).
 pub const MAX_SESSION_TIMEOUT_SECONDS: u64 = 28_800;
 const MAX_SESSION_SECONDS: u64 = MAX_SESSION_TIMEOUT_SECONDS;
+/// The longest AWS call timeout the builder accepts.
+const MAX_AWS_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// The longest execution timeout the builder accepts: one AWS session.
+const MAX_EXECUTION_TIMEOUT: Duration = Duration::from_secs(MAX_SESSION_SECONDS);
 
 /// The language of a `executeCode` run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -64,6 +68,8 @@ pub struct CodeInterpreter {
     max_output_chars: usize,
     name: Option<String>,
     record_content: bool,
+    aws_call_timeout: Duration,
+    execution_timeout: Duration,
     session: Arc<Session>,
 }
 
@@ -120,7 +126,8 @@ impl CodeInterpreter {
     /// A code interpreter that uses the AWS configuration `config`.
     ///
     /// The defaults: the system interpreter, a 900-second session timeout,
-    /// 20,000 characters of output per stream, and no content in the spans.
+    /// 20,000 characters of output per stream, a 30-second AWS call timeout,
+    /// a 300-second execution timeout, and no content in the spans.
     pub fn new(config: &SdkConfig) -> Self {
         Self {
             identifier: DEFAULT_IDENTIFIER.into(),
@@ -128,6 +135,8 @@ impl CodeInterpreter {
             max_output_chars: 20_000,
             name: None,
             record_content: false,
+            aws_call_timeout: Duration::from_secs(30),
+            execution_timeout: Duration::from_secs(300),
             session: Arc::new(Session {
                 client: Client::new(config),
                 active: Mutex::new(None),
@@ -176,6 +185,34 @@ impl CodeInterpreter {
     #[must_use]
     pub fn record_content(mut self, on: bool) -> Self {
         self.record_content = on;
+        self
+    }
+
+    /// Sets how long one AWS call may take to start or stop a session. Defaults
+    /// to 30 seconds, and at most 300. Zero, or more than 300, fails the call
+    /// with [`Error::InvalidInput`] before any AWS call.
+    ///
+    /// A start that times out may still have taken effect on AWS. The session
+    /// is then not recorded, and it ends at its own session timeout.
+    #[must_use]
+    pub fn aws_call_timeout(mut self, timeout: Duration) -> Self {
+        self.aws_call_timeout = timeout;
+        self
+    }
+
+    /// Sets how long one run may take, from sending it to its last result.
+    /// Defaults to 300 seconds, and at most one session (28,800 seconds). Zero,
+    /// or more than that, fails the call with [`Error::InvalidInput`] before any
+    /// AWS call. A run that takes longer fails with [`Error::ExecutionTimeout`].
+    ///
+    /// The session keeps running after a timeout, so its files and variables
+    /// stay. Calls on one interpreter run one at a time. A call in progress
+    /// holds the session lock, so [`close`](Self::close) waits for it: at most
+    /// `execution_timeout`, or `aws_call_timeout` plus `execution_timeout` when
+    /// that call also starts the session.
+    #[must_use]
+    pub fn execution_timeout(mut self, timeout: Duration) -> Self {
+        self.execution_timeout = timeout;
         self
     }
 
@@ -238,22 +275,29 @@ impl CodeInterpreter {
 
     /// Stops the session. Does nothing when no session is running.
     ///
-    /// If AWS refuses the stop, the session is kept, so a later `close` or the
-    /// drop of the last clone can try again. A session AWS reports as already
-    /// gone counts as stopped.
+    /// If AWS refuses the stop, or does not answer within the AWS call timeout,
+    /// the session is kept, so a later `close` or the drop of the last clone can
+    /// try again. A session AWS reports as already gone counts as stopped. A
+    /// call in progress delays `close`: see [`execution_timeout`](Self::execution_timeout).
     pub async fn close(&self) -> Result<(), Error> {
         let mut slot = self.session.active.lock().await;
         let Some(active) = slot.take() else {
             return Ok(());
         };
-        let stopped = self
+        let call = self
             .session
             .client
             .stop_code_interpreter_session()
             .code_interpreter_identifier(&active.identifier)
             .session_id(&active.session_id)
-            .send()
-            .await;
+            .send();
+        let stopped = match tokio::time::timeout(self.aws_call_timeout, call).await {
+            Ok(stopped) => stopped,
+            Err(_) => {
+                *slot = Some(active);
+                return Err(Error::Stop(text_error("stopping the session timed out")));
+            }
+        };
         match stopped {
             Ok(_) => Ok(()),
             Err(error) if is_session_gone(&error) => Ok(()),
@@ -269,6 +313,7 @@ impl CodeInterpreter {
         name: ToolName,
         arguments: ToolArguments,
     ) -> Result<ExecutionOutput, Error> {
+        self.validate()?;
         let mut slot = self.session.active.lock().await;
         let active = match slot.clone() {
             Some(active) => active,
@@ -298,6 +343,23 @@ impl CodeInterpreter {
         Ok(output)
     }
 
+    /// Refuses timeouts outside their range before any AWS call.
+    fn validate(&self) -> Result<(), Error> {
+        if self.aws_call_timeout.is_zero() || self.aws_call_timeout > MAX_AWS_CALL_TIMEOUT {
+            return Err(Error::InvalidInput(format!(
+                "aws_call_timeout must be from 1 second to {} seconds",
+                MAX_AWS_CALL_TIMEOUT.as_secs()
+            )));
+        }
+        if self.execution_timeout.is_zero() || self.execution_timeout > MAX_EXECUTION_TIMEOUT {
+            return Err(Error::InvalidInput(format!(
+                "execution_timeout must be from 1 second to {} seconds",
+                MAX_EXECUTION_TIMEOUT.as_secs()
+            )));
+        }
+        Ok(())
+    }
+
     async fn start(&self) -> Result<Active, Error> {
         let timeout = session_seconds(self.session_timeout)?;
         let mut request = self
@@ -309,10 +371,12 @@ impl CodeInterpreter {
         if let Some(name) = &self.name {
             request = request.name(name);
         }
-        let started = request
-            .send()
-            .await
-            .map_err(|error| Error::Start(boxed(error)))?;
+        let started = match tokio::time::timeout(self.aws_call_timeout, request.send()).await {
+            Ok(started) => started.map_err(|error| Error::Start(boxed(error)))?,
+            Err(_) => {
+                return Err(Error::Start(text_error("starting the session timed out")));
+            }
+        };
         Ok(Active {
             identifier: self.identifier.clone(),
             session_id: started.session_id().to_owned(),
@@ -326,41 +390,48 @@ impl CodeInterpreter {
         name: ToolName,
         arguments: ToolArguments,
     ) -> Result<Vec<CodeInterpreterResult>, Error> {
-        let mut answer = self
-            .session
-            .client
-            .invoke_code_interpreter()
-            .code_interpreter_identifier(&active.identifier)
-            .session_id(&active.session_id)
-            .name(name)
-            .arguments(arguments)
-            .send()
-            .await
-            .map_err(|error| {
+        let collected = tokio::time::timeout(self.execution_timeout, async {
+            let call = self
+                .session
+                .client
+                .invoke_code_interpreter()
+                .code_interpreter_identifier(&active.identifier)
+                .session_id(&active.session_id)
+                .name(name)
+                .arguments(arguments)
+                .send();
+            let mut answer = call.await.map_err(|error| {
                 if is_session_gone(&error) {
                     Error::SessionEnded
                 } else {
                     Error::Invoke(boxed(error))
                 }
             })?;
-        let mut results = Vec::new();
-        loop {
-            let event = answer.stream.recv().await.map_err(|error| {
-                if is_session_gone(&error) {
-                    Error::SessionEnded
-                } else {
-                    Error::Stream(boxed(error))
+            let mut results = Vec::new();
+            loop {
+                let event = answer.stream.recv().await.map_err(|error| {
+                    if is_session_gone(&error) {
+                        Error::SessionEnded
+                    } else {
+                        Error::Stream(boxed(error))
+                    }
+                })?;
+                match event {
+                    None => break,
+                    Some(CodeInterpreterStreamOutput::Result(result)) => results.push(result),
+                    Some(other) => tracing::debug!(
+                        unknown = other.is_unknown(),
+                        "skipped a code interpreter stream event this crate does not map"
+                    ),
                 }
-            })?;
-            match event {
-                None => break,
-                Some(CodeInterpreterStreamOutput::Result(result)) => results.push(result),
-                Some(other) => tracing::debug!(
-                    unknown = other.is_unknown(),
-                    "skipped a code interpreter stream event this crate does not map"
-                ),
             }
-        }
+            Ok::<_, Error>(results)
+        })
+        .await;
+        let results = match collected {
+            Ok(results) => results?,
+            Err(_) => return Err(Error::ExecutionTimeout(self.execution_timeout)),
+        };
         if results.is_empty() {
             return Err(Error::NoResult);
         }
@@ -423,6 +494,8 @@ mod tests {
     use aws_smithy_types::body::SdkBody;
 
     use super::{Active, CodeInterpreter, Error, Language, session_seconds};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     /// A config whose HTTP calls are answered by `replies`, in order, with no retries.
     fn replaying(replies: Vec<(u16, Option<&str>, &str)>) -> CodeInterpreter {
@@ -566,5 +639,60 @@ mod tests {
             !text.contains("sess-debug-42"),
             "debug shows the id: {text}"
         );
+    }
+
+    /// An answer that starts and then never finishes: the execution timeout ends the
+    /// call, and the session stays in the slot for the next call.
+    #[tokio::test]
+    async fn a_run_that_never_finishes_hits_the_execution_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 8192];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ntransfer-encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                held.push(stream);
+            }
+        });
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url(format!("http://127.0.0.1:{port}"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "test", "test", None, None, "test",
+            )))
+            .retry_config(RetryConfig::disabled())
+            .build();
+        let interpreter = CodeInterpreter::new(&config)
+            .aws_call_timeout(Duration::from_secs(5))
+            .execution_timeout(Duration::from_millis(300));
+        set_session(&interpreter, "sess-21").await;
+        let error = interpreter
+            .execute_command("sleep 100")
+            .await
+            .expect_err("the run should time out");
+        assert!(matches!(error, Error::ExecutionTimeout(_)), "{error:?}");
+        assert_eq!(interpreter.session_id().await.as_deref(), Some("sess-21"));
+    }
+
+    /// Out-of-range timeouts fail before any AWS call: the replay has no answers.
+    #[tokio::test]
+    async fn timeouts_are_checked_before_any_aws_call() {
+        let zero = replaying(vec![]).aws_call_timeout(Duration::ZERO);
+        assert!(matches!(
+            zero.execute_command("ls").await,
+            Err(Error::InvalidInput(_))
+        ));
+        let endless = replaying(vec![]).execution_timeout(Duration::MAX);
+        assert!(matches!(
+            endless.execute_command("ls").await,
+            Err(Error::InvalidInput(_))
+        ));
     }
 }
