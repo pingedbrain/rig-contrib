@@ -164,3 +164,102 @@ async fn icon_sources_must_be_http_urls_or_data_uris() -> anyhow::Result<()> {
     ensure!(good.into_router().is_ok(), "http(s) and data: are accepted");
     Ok(())
 }
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Answer {
+    text: String,
+}
+
+/// The entry of a listing whose `name` is `name`, or an error naming the listing.
+fn named<'a>(listing: &'a Value, name: &str) -> anyhow::Result<&'a Value> {
+    listing
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == name))
+        .ok_or_else(|| anyhow::anyhow!("an entry named {name}: {listing}"))
+}
+
+#[tokio::test]
+async fn agents_and_binary_resources_list_their_title_and_icons() -> anyhow::Result<()> {
+    let (agent, _) = crate::mcp::streaming_agent("Rig helper", &[]);
+    let (typed, _) = crate::mcp::streaming_agent("Task extractor", &[]);
+    let server = McpServer::new("presented")
+        .agent_presented(
+            agent,
+            Presentation::new().title("Helper").icon(Icon::new(SVG)),
+        )
+        .typed_agent_presented::<Answer>(
+            typed,
+            Presentation::new().title("Extractor").icon(Icon::new(SVG)),
+        )
+        .binary_resource_presented(
+            "memo://bin",
+            "bin",
+            "application/octet-stream",
+            [1_u8, 2, 3],
+            Presentation::new()
+                .title("Binary")
+                .icon(Icon::new("https://example.com/bin.png")),
+        );
+    let (client, _) = connect(server).await?;
+
+    let tools: Value = serde_json::to_value(client.list_all_tools().await?)?;
+    let helper = named(&tools, "rig_helper")?;
+    ensure!(helper.get("title") == Some(&json!("Helper")), "{tools}");
+    ensure!(
+        helper.get("icons") == Some(&json!([{"src": SVG}])),
+        "{tools}"
+    );
+    let extractor = named(&tools, "task_extractor")?;
+    ensure!(
+        extractor.get("title") == Some(&json!("Extractor")),
+        "{tools}"
+    );
+    ensure!(
+        extractor.get("icons") == Some(&json!([{"src": SVG}])),
+        "{tools}"
+    );
+
+    let resources: Value = serde_json::to_value(client.list_all_resources().await?)?;
+    let binary = first(&resources)?;
+    ensure!(binary.get("title") == Some(&json!("Binary")), "{resources}");
+    ensure!(
+        binary.get("icons") == Some(&json!([{"src": "https://example.com/bin.png"}])),
+        "{resources}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn presented_agents_and_binary_resources_check_their_icons() -> anyhow::Result<()> {
+    let bad = Presentation::new().icon(Icon::new("file:///etc/icon.png"));
+    let (agent, _) = crate::mcp::streaming_agent("Rig helper", &[]);
+    let (typed, _) = crate::mcp::streaming_agent("Task extractor", &[]);
+
+    let error = McpServer::new("bad")
+        .agent_presented(agent, bad.clone())
+        .into_router()
+        .err();
+    ensure!(
+        matches!(&error, Some(BuildError::InvalidIcon(src)) if src == "file:///etc/icon.png"),
+        "{error:?}"
+    );
+
+    let error = McpServer::new("bad")
+        .typed_agent_presented::<Answer>(typed, bad.clone())
+        .into_router()
+        .err();
+    ensure!(
+        matches!(&error, Some(BuildError::InvalidIcon(src)) if src == "file:///etc/icon.png"),
+        "{error:?}"
+    );
+
+    let error = McpServer::new("bad")
+        .binary_resource_presented("memo://bin", "bin", "image/png", [0_u8], bad)
+        .into_router()
+        .err();
+    ensure!(
+        matches!(&error, Some(BuildError::InvalidIcon(src)) if src == "file:///etc/icon.png"),
+        "{error:?}"
+    );
+    Ok(())
+}
