@@ -183,6 +183,7 @@ async fn rpc(
                     &params,
                     GetTaskRequest {
                         id,
+                        // An out-of-range historyLength is dropped, which means no limit.
                         history_length: body["historyLength"]
                             .as_i64()
                             .and_then(|n| i32::try_from(n).ok()),

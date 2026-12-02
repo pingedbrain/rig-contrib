@@ -175,13 +175,18 @@ async fn the_bearer_token_guards_calls_but_not_cards() -> anyhow::Result<()> {
         }
     }
 
-    // The scheme is case-insensitive, as RFC 9110 has it: the call passes the guard.
+    // The scheme is case-insensitive, as RFC 9110 has it: the call reaches the handler.
     for auth in ["bearer s3cret", "BEARER s3cret"] {
         let passed = call(&url, V03_PATH, Some(auth)).await?;
         ensure!(
-            passed.status() != reqwest::StatusCode::UNAUTHORIZED,
-            "{auth}: refused with status {}",
+            passed.status().is_success(),
+            "{auth}: status {}",
             passed.status()
+        );
+        let body: serde_json::Value = passed.json().await?;
+        ensure!(
+            body.get("jsonrpc") == Some(&"2.0".into()),
+            "{auth}: not a JSON-RPC answer: {body}"
         );
     }
 

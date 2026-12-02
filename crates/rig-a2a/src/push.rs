@@ -286,14 +286,12 @@ impl PushConfigStore for CheckedPushStore {
         {
             return Err(too_long("token", MAX_PUSH_CONFIG_TOKEN_BYTES));
         }
+        let mut held = self.held.lock().await;
         // Re-saving an existing config replaces it and does not count again.
-        // Read before the lock. A racing save of the same new id can only
-        // over-count it, and `drop_finished` corrects that when the task ends.
         let replacing = match &config.id {
             Some(id) => self.inner.get(&config.task_id, id).await.is_ok(),
             None => false,
         };
-        let mut held = self.held.lock().await;
         if !replacing {
             if held.per_task.get(&config.task_id).copied().unwrap_or(0) >= self.max_per_task {
                 return Err(too_many("for this task", self.max_per_task));
@@ -458,6 +456,35 @@ mod tests {
             store.save(over_token).await.is_err(),
             "token one byte over the cap"
         );
+    }
+
+    /// Concurrent saves and deletes keep the counts in step with the store
+    /// and inside the caps: the check and the write happen under one lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_saves_and_deletes_keep_the_caps() {
+        let tasks = Arc::new(InMemoryTaskStore::new());
+        tasks.create(task("t1", TaskState::Working)).await.unwrap();
+        let store = Arc::new(wrapper(Arc::clone(&tasks)).with_limits(3, 3));
+        let mut workers = Vec::new();
+        for n in 0..40 {
+            let store = Arc::clone(&store);
+            workers.push(tokio::spawn(async move {
+                let mut saved = config("t1");
+                saved.id = Some(format!("c{}", n % 6));
+                // Refusals are expected at the cap; only the invariants matter.
+                let _ = store.save(saved).await;
+                let _ = store.delete("t1", &format!("c{}", n % 4)).await;
+            }));
+        }
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        let stored = store.list("t1").await.unwrap().len();
+        let held = store.held.lock().await;
+        assert!(stored <= 3, "per-task cap exceeded: {stored}");
+        assert!(held.total <= 3, "total cap exceeded: {}", held.total);
+        assert_eq!(held.per_task.get("t1").copied().unwrap_or(0), stored);
+        assert_eq!(held.total, stored);
     }
 
     #[test]

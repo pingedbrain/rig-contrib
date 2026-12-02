@@ -7,7 +7,6 @@ Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 - `RemoteAgentBuilder` `Debug` output shows `<redacted>` in place of the bearer token.
 - The server accepts the `Bearer` scheme in any letter case, as RFC 9110 says. Calls that the server refused for a differently cased scheme now pass.
 - The v0.3 `historyLength` is dropped when it does not fit in `i32`, instead of wrapping.
-- Push config saves read the store before taking the config lock.
 
 ## 0.47.11 (2026-12-01)
 
