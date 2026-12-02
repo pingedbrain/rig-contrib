@@ -1,7 +1,6 @@
 //! Bad and dead OTLP endpoints are reported, not silent.
 
 use std::net::TcpListener;
-use std::sync::{Mutex, PoisonError};
 
 use opentelemetry::trace::{Tracer, TracerProvider as _};
 use rig_otel::Telemetry;
@@ -56,26 +55,38 @@ pub(crate) mod warnings {
     }
 }
 
-/// The process environment is shared, so the tests that set OTLP variables
-/// take this lock.
-static ENV: Mutex<()> = Mutex::new(());
+/// Set in a child process only. The parent sets `OTEL_EXPORTER_OTLP_ENDPOINT`
+/// on the child, so no test in this process changes the environment that the
+/// other tests read.
+const CHILD: &str = "RIG_OTEL_ENDPOINT_CHILD";
 
-/// Build telemetry with `OTEL_EXPORTER_OTLP_ENDPOINT` set to `endpoint`.
-fn build_with_endpoint(endpoint: &str) -> Telemetry {
-    let _lock = ENV.lock().unwrap_or_else(PoisonError::into_inner);
-    // SAFETY: `ENV` serialises the tests that touch this variable, and the
-    // exporters read it only while `build` runs, under the same lock.
-    unsafe { std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint) };
-    let built = Telemetry::builder().logs(false).build();
-    // SAFETY: as above.
-    unsafe { std::env::remove_var("OTEL_EXPORTER_OTLP_ENDPOINT") };
-    built.expect("setup succeeds with a bad endpoint").0
+/// Runs the test `case` in a child process with `OTEL_EXPORTER_OTLP_ENDPOINT`
+/// set to `endpoint`.
+fn run_child(case: &str, endpoint: &str) {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case])
+        .env(CHILD, "1")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{case} with {endpoint}: {status}");
 }
 
 #[test]
 fn an_invalid_endpoint_is_reported_and_setup_still_succeeds() {
+    run_child("endpoint::child_invalid_endpoint", "not-a-url");
+}
+
+#[test]
+fn child_invalid_endpoint() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
     crate::pin_global_default();
-    let _telemetry = build_with_endpoint("not-a-url");
+    let (_telemetry, _) = Telemetry::builder()
+        .logs(false)
+        .build()
+        .expect("setup succeeds with a bad endpoint");
 
     let warned = warnings::containing("OTEL_EXPORTER_OTLP_ENDPOINT=not-a-url");
     assert_eq!(warned.len(), 1, "{warned:?}");
@@ -83,14 +94,28 @@ fn an_invalid_endpoint_is_reported_and_setup_still_succeeds() {
 
 #[test]
 fn an_unreachable_endpoint_warns_once_naming_the_endpoint_and_signal() {
-    crate::pin_global_default();
     // A port nothing listens on: bind, note the port, release it.
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free local port")
         .port();
-    let endpoint = format!("http://127.0.0.1:{port}");
-    let telemetry = build_with_endpoint(&endpoint);
+    run_child(
+        "endpoint::child_unreachable_endpoint",
+        &format!("http://127.0.0.1:{port}"),
+    );
+}
+
+#[test]
+fn child_unreachable_endpoint() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
+    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").expect("set by the parent");
+    crate::pin_global_default();
+    let (telemetry, _) = Telemetry::builder()
+        .logs(false)
+        .build()
+        .expect("setup succeeds with an unreachable endpoint");
 
     let tracer = telemetry.tracer_provider().tracer("endpoint-test");
     for _ in 0..3 {

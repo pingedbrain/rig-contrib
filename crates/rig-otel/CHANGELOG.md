@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Log failed exports from the CloudWatch exporters (`aws_cloudwatch()`), as the OTLP exporters already do: a warning naming the signal and endpoint, at most once a minute per exporter.
+- Document the `aws` feature and `aws_cloudwatch()` in the README. Fix the README's bucket claim: the legacy names use the legacy buckets by default.
+
 ## 0.47.11 (2026-12-01)
 
 - Add `TelemetryBuilder::metrics_semconv` and `GenAiSemconv` to opt in to the current GenAI metric names (`gen_ai.client.inference.duration` and the other renamed metrics, see the README's "Metric names and migration"), or to both names, with `OTEL_SEMCONV_STABILITY_OPT_IN`. The legacy names stay the default, and the legacy `gen_ai.client.operation.duration` and `gen_ai.client.token.usage` are deprecated.

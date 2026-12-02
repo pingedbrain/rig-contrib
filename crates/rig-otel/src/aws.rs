@@ -16,7 +16,7 @@ use bytes::Bytes;
 use opentelemetry_http::{HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 
-use crate::{InitError, TelemetryBuilder};
+use crate::{InitError, TelemetryBuilder, endpoint};
 
 /// Why the CloudWatch exporters could not be set up.
 #[derive(Debug, thiserror::Error)]
@@ -188,19 +188,19 @@ impl TelemetryBuilder {
             .with_http()
             .with_http_client(client(spans.1)?)
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-            .with_endpoint(spans.0)
+            .with_endpoint(spans.0.clone())
             .build()
             .map_err(InitError::SpanExporter)?;
         let metrics_exporter = opentelemetry_otlp::MetricExporter::builder()
             .with_http()
             .with_http_client(client(metrics.1)?)
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-            .with_endpoint(metrics.0)
+            .with_endpoint(metrics.0.clone())
             .build()
             .map_err(InitError::MetricExporter)?;
         Ok(self
-            .span_exporter(spans_exporter)
-            .metric_exporter(metrics_exporter))
+            .span_exporter(endpoint::Spans::new(spans_exporter, spans.0))
+            .metric_exporter(endpoint::Metrics::new(metrics_exporter, metrics.0)))
     }
 }
 
@@ -214,14 +214,53 @@ mod tests {
 
     use super::{DEFAULT_TIMEOUT, TelemetryBuilder, export_timeout_from};
 
-    /// As `tests/integration`: a global default, so exporter-thread warnings
-    /// do not depend on which test ran first.
+    /// The warnings rig-otel logs from its exporter threads, which a
+    /// thread-local default does not see.
+    static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    struct Recorder;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if *meta.level() != tracing::Level::WARN || !meta.target().starts_with("rig_otel") {
+                return;
+            }
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            WARNINGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.0);
+        }
+    }
+
+    /// A global default with the warning recorder, so exporter-thread
+    /// warnings do not depend on which test ran first.
     fn pin_global_default() {
         static PIN: std::sync::Once = std::sync::Once::new();
         PIN.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(
-                tracing::subscriber::NoSubscriber::default(),
+            let registry = tracing_subscriber::layer::SubscriberExt::with(
+                tracing_subscriber::Registry::default(),
+                Recorder,
             );
+            let _ = tracing::subscriber::set_global_default(registry);
         });
     }
     use crate::Telemetry;
@@ -327,6 +366,20 @@ mod tests {
         .expect("flush did not return within 10 s")
         .unwrap();
         assert!(flushed.is_err(), "flush against a hung endpoint must fail");
+        let warned: Vec<String> = WARNINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|message| message.contains(&base))
+            .cloned()
+            .collect();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned
+                .iter()
+                .all(|message| message.contains("OTLP traces export")),
+            "{warned:?}"
+        );
         assert!(
             flush_took < Duration::from_secs(2),
             "flush took {flush_took:?}"
