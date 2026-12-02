@@ -59,8 +59,9 @@ impl Capture {
     }
 
     /// The finished spans, once the caller has read the whole response. The
-    /// run's span ends before the server finishes the body, so after a full
-    /// read a single flush exports it; no polling is needed.
+    /// run's span drops when the run's stream finishes, which happens before
+    /// the body reports end-of-stream to the client. So after a full read the
+    /// span has ended, and a single flush exports it; no polling is needed.
     fn spans_after_response(&self, name: &str) -> anyhow::Result<Vec<SpanData>> {
         self.telemetry.force_flush()?;
         let spans = self.spans.get_finished_spans()?;

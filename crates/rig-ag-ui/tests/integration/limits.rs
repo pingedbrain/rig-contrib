@@ -1,7 +1,7 @@
 //! Limits: body size, concurrent runs, and the run's time limit.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{kinds, post, run_input, spawn, sse_events};
+
+/// Bounds each request in these tests, so a hung server fails the test
+/// instead of hanging `cargo test`.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::test]
 async fn a_body_over_the_limit_is_413() -> anyhow::Result<()> {
@@ -43,6 +47,8 @@ async fn a_run_over_the_concurrency_limit_is_503_with_retry_after() -> anyhow::R
     let held = Arc::new(Notify::new());
     let held_signal = Arc::clone(&held);
     let (release, released) = mpsc::channel::<()>();
+    // The receiver is Send but not Sync, and the factory must be Sync. The
+    // mutex makes it shareable; only the one per-run call ever locks it.
     let released = Mutex::new(released);
     let model = MockCompletionModel::from_stream_turns([vec![
         MockStreamEvent::text("hi"),
@@ -54,10 +60,11 @@ async fn a_run_over_the_concurrency_limit_is_503_with_retry_after() -> anyhow::R
             // Blocking a runtime worker here could starve the second request on
             // a two-worker runtime; block_in_place lets the runtime move the
             // worker's other tasks to another thread while this one waits.
+            // block_in_place panics on a current-thread runtime, which is why
+            // this test uses the multi_thread flavor above.
             tokio::task::block_in_place(|| {
-                if let Ok(released) = released.lock() {
-                    let _ = released.recv();
-                }
+                let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = released.recv();
             });
         }
         AgentBuilder::new(model.clone()).name("Helper").build()
@@ -77,12 +84,16 @@ async fn a_run_over_the_concurrency_limit_is_503_with_retry_after() -> anyhow::R
         .await
         .context("the first run never reached the factory")?;
 
-    let second = post(
-        &url,
-        &run_input("run-2", json!([{"role": "user", "content": "hi"}])),
-        None,
+    let second = tokio::time::timeout(
+        RESPONSE_TIMEOUT,
+        post(
+            &url,
+            &run_input("run-2", json!([{"role": "user", "content": "hi"}])),
+            None,
+        ),
     )
-    .await?;
+    .await
+    .context("the second run got no response")??;
     ensure!(second.status() == 503, "got {}", second.status());
     ensure!(second.headers()["retry-after"] == "1", "Retry-After: 1");
 
@@ -172,12 +183,16 @@ async fn a_client_that_disconnects_releases_its_slot() -> anyhow::Result<()> {
 
     let mut served = false;
     for _ in 0..40 {
-        let second = post(
-            &url,
-            &run_input("run-2", json!([{"role": "user", "content": "hi"}])),
-            None,
+        let second = tokio::time::timeout(
+            RESPONSE_TIMEOUT,
+            post(
+                &url,
+                &run_input("run-2", json!([{"role": "user", "content": "hi"}])),
+                None,
+            ),
         )
-        .await?;
+        .await
+        .context("a run after the disconnect got no response")??;
         if second.status() == 200 {
             served = true;
             break;
