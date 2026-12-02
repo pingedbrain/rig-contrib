@@ -186,6 +186,16 @@ impl McpServer {
     /// [`BuildError::DuplicateTool`].
     #[must_use]
     pub fn agent(self, agent: Agent) -> Self {
+        self.agent_presented(agent, Presentation::default())
+    }
+
+    /// Expose `agent` as [`agent`](Self::agent) does, with a title and icons
+    /// for clients to show; see [`Presentation`].
+    ///
+    /// Another tool with the agent's name makes serving fail with
+    /// [`BuildError::DuplicateTool`].
+    #[must_use]
+    pub fn agent_presented(self, agent: Agent, presentation: Presentation) -> Self {
         let (name, description) = agent_identity(&agent);
         let output = json!({
             "type": "object",
@@ -195,8 +205,9 @@ impl McpServer {
             },
             "required": ["answer", "session_id"]
         });
-        let tool = rmcp::model::Tool::new(name, description, Arc::new(agent_input()))
+        let mut tool = rmcp::model::Tool::new(name, description, Arc::new(agent_input()))
             .with_raw_output_schema(Arc::new(object(output)));
+        presentation.apply_tool(&mut tool);
         self.add(Entry {
             tool,
             kind: Kind::Agent(Box::new(agent), None),
@@ -220,10 +231,29 @@ impl McpServer {
             + Sync
             + 'static,
     {
+        self.typed_agent_presented::<T>(agent, Presentation::default())
+    }
+
+    /// Expose `agent` as [`typed_agent`](Self::typed_agent) does, with a title
+    /// and icons for clients to show; see [`Presentation`].
+    ///
+    /// Another tool with the agent's name makes serving fail with
+    /// [`BuildError::DuplicateTool`].
+    #[must_use]
+    pub fn typed_agent_presented<T>(self, agent: Agent, presentation: Presentation) -> Self
+    where
+        T: schemars::JsonSchema
+            + serde::de::DeserializeOwned
+            + serde::Serialize
+            + Send
+            + Sync
+            + 'static,
+    {
         let (name, description) = agent_identity(&agent);
         let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default();
-        let tool = rmcp::model::Tool::new(name, description, Arc::new(agent_input()))
+        let mut tool = rmcp::model::Tool::new(name, description, Arc::new(agent_input()))
             .with_raw_output_schema(Arc::new(object(schema)));
+        presentation.apply_tool(&mut tool);
         let typed: TypedAnswer = Arc::new(|agent, prompt, history| {
             Box::pin(async move {
                 let response = agent
@@ -312,7 +342,8 @@ impl McpServer {
 
     /// Keep agent sessions in memory, at most `max` of them; the oldest one
     /// started is forgotten first. This is the default, with
-    /// [`DEFAULT_MAX_CONTEXTS`](crate::DEFAULT_MAX_CONTEXTS).
+    /// [`DEFAULT_MAX_CONTEXTS`](crate::DEFAULT_MAX_CONTEXTS). It replaces the
+    /// store set by [`history_store`](Self::history_store); the last call wins.
     #[must_use]
     pub fn max_sessions(mut self, max: usize) -> Self {
         self.history = Arc::new(InMemory::new(max));
@@ -321,7 +352,8 @@ impl McpServer {
 
     /// Keep agent sessions in any [`rig_memory`] store (`DirStore` on disk,
     /// `rig-sqlite`, `rig-postgres`), so they survive restarts and several
-    /// servers can share them.
+    /// servers can share them. It replaces the limit set by
+    /// [`max_sessions`](Self::max_sessions); the last call wins.
     #[must_use]
     pub fn history_store<S>(mut self, store: S) -> Self
     where
@@ -349,11 +381,19 @@ impl McpServer {
         self
     }
 
-    /// Stop an agent run that takes longer than `max`.
+    /// Stop an agent run or tool call that takes longer than `max`. A duration
+    /// too large to add to the clock means no deadline. A call is dropped at
+    /// its next await point, so side effects may be half done, and any task it
+    /// spawned keeps running.
     #[must_use]
     pub fn max_run_duration(mut self, max: Duration) -> Self {
         self.max_run = max;
         self
+    }
+
+    /// When a call starting now must stop, or `None` for no deadline.
+    fn run_deadline(&self) -> Option<tokio::time::Instant> {
+        tokio::time::Instant::now().checked_add(self.max_run)
     }
 
     /// How long clients may cache what the server offers from its fixed
@@ -416,11 +456,29 @@ impl McpServer {
         mime_type: impl Into<String>,
         bytes: impl AsRef<[u8]>,
     ) -> Self {
+        self.binary_resource_presented(uri, name, mime_type, bytes, Presentation::default())
+    }
+
+    /// Offer a binary resource as [`binary_resource`](Self::binary_resource)
+    /// does, with a title and icons for clients to show; see [`Presentation`].
+    ///
+    /// Another resource with the same URI makes serving fail with
+    /// [`BuildError::DuplicateResource`].
+    #[must_use]
+    pub fn binary_resource_presented(
+        self,
+        uri: impl Into<String>,
+        name: impl Into<String>,
+        mime_type: impl Into<String>,
+        bytes: impl AsRef<[u8]>,
+        presentation: Presentation,
+    ) -> Self {
         use base64::Engine;
 
         let uri = uri.into();
         let mime_type = mime_type.into();
-        let resource = Resource::new(uri.clone(), name).with_mime_type(mime_type.clone());
+        let mut resource = Resource::new(uri.clone(), name).with_mime_type(mime_type.clone());
+        presentation.apply_resource(&mut resource);
         let contents = ResourceContents::BlobResourceContents {
             uri,
             mime_type: Some(mime_type),
@@ -1214,9 +1272,16 @@ impl ServerHandler for Handler {
                     crate::otel::Incoming::of(&context).continue_in(&span, None);
                     tracing::Instrument::instrument(run, span)
                 };
-                match run.await {
-                    Ok(output) => tool_result(output),
-                    Err(failure) => error(&failure.to_string()),
+                let deadline = self.0.server.run_deadline();
+                let outcome = tokio::select! {
+                    // rmcp drops the response to a cancelled request, so this text is not sent.
+                    _ = context.ct.cancelled() => return Ok(CallToolResponse::Complete(error("Cancelled."))),
+                    outcome = within(deadline, run) => outcome,
+                };
+                match outcome {
+                    None => error("The tool took longer than allowed."),
+                    Some(Ok(output)) => tool_result(output),
+                    Some(Err(failure)) => error(&failure.to_string()),
                 }
             }
             Kind::Agent(agent, typed) => {
@@ -1225,6 +1290,14 @@ impl ServerHandler for Handler {
             }
         };
         Ok(CallToolResponse::Complete(result))
+    }
+}
+
+/// Runs `future` to completion, or gives up with `None` when `deadline` passes.
+async fn within<F: Future>(deadline: Option<tokio::time::Instant>, future: F) -> Option<F::Output> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, future).await.ok(),
+        None => Some(future.await),
     }
 }
 
@@ -1268,7 +1341,7 @@ impl Handler {
                 return Ok(error("The session could not be loaded."));
             }
         };
-        let deadline = tokio::time::Instant::now() + server.max_run;
+        let deadline = server.run_deadline();
         let prompt = Message::user(message);
 
         if let Some(typed) = typed {
@@ -1276,12 +1349,12 @@ impl Handler {
                 tracing::Instrument::instrument(typed(agent.clone(), prompt, prior), span.clone());
             let outcome = tokio::select! {
                 _ = context.ct.cancelled() => return Ok(error("Cancelled.")),
-                outcome = tokio::time::timeout_at(deadline, run) => outcome,
+                outcome = within(deadline, run) => outcome,
             };
             return Ok(match outcome {
-                Err(_) => error("The agent run took longer than allowed."),
-                Ok(Err(message)) => error(&message),
-                Ok(Ok((value, messages))) => {
+                None => error("The agent run took longer than allowed."),
+                Some(Err(message)) => error(&message),
+                Some(Ok((value, messages))) => {
                     self.save(&session, messages, &span).await;
                     let mut result = CallToolResult::success(vec![
                         ContentBlock::text(value.to_string()),
@@ -1299,10 +1372,10 @@ impl Handler {
         loop {
             let item = tokio::select! {
                 _ = context.ct.cancelled() => return Ok(error("Cancelled.")),
-                item = tokio::time::timeout_at(deadline, stream.next()) => match item {
-                    Err(_) => return Ok(error("The agent run took longer than allowed.")),
-                    Ok(None) => return Ok(error("The agent run ended without an answer.")),
-                    Ok(Some(item)) => item,
+                item = within(deadline, stream.next()) => match item {
+                    None => return Ok(error("The agent run took longer than allowed.")),
+                    Some(None) => return Ok(error("The agent run ended without an answer.")),
+                    Some(Some(item)) => item,
                 },
             };
             match item {

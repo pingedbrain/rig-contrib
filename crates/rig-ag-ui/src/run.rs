@@ -501,18 +501,16 @@ pub(crate) fn run(
         let _permit = permit;
         let Plan { thread_id, run_id, history, prompt, documents, frontend } = plan;
         let mut guard = OutcomeGuard { span: span.clone(), recorded: false };
-        let names: HashSet<String> = match &shared.source {
+        let tools: Vec<FrontendTool> = match &shared.source {
             Source::Fixed(_) => {
                 if !frontend.is_empty() {
                     tracing::debug!(run = %run_id, "frontend tools are ignored: the server was built with AgUiServer::new");
                 }
-                HashSet::new()
+                Vec::new()
             }
-            Source::Factory { backend, .. } => accepted(frontend.clone(), backend, &run_id)
-                .into_iter()
-                .map(|tool| tool.name)
-                .collect(),
+            Source::Factory { backend, .. } => accepted(frontend, backend, &run_id),
         };
+        let names: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
         let mut mapper = Mapper::new(&thread_id, &run_id, shared.reasoning, names.clone());
         yield sse(&mapper.started());
 
@@ -527,11 +525,8 @@ pub(crate) fn run(
 
         let agent = match &shared.source {
             Source::Fixed(agent) => agent.clone(),
-            Source::Factory { build, backend } => {
-                let proxies: Vec<DynamicTool> = accepted(frontend, backend, &run_id)
-                    .iter()
-                    .filter_map(proxy)
-                    .collect();
+            Source::Factory { build, .. } => {
+                let proxies: Vec<DynamicTool> = tools.iter().filter_map(proxy).collect();
                 (build)(proxies)
             }
         };

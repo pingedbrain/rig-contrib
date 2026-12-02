@@ -2,6 +2,14 @@ use a2a::{TaskArtifactUpdateEvent, TaskStatus, TaskStatusUpdateEvent};
 
 use super::*;
 
+#[test]
+fn the_builder_debug_output_never_shows_the_bearer_token() {
+    let builder = RemoteAgent::builder("http://127.0.0.1:1").bearer_token("s3cret-token-xyz");
+    let shown = format!("{builder:?}");
+    assert!(!shown.contains("s3cret-token-xyz"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+}
+
 fn chunk(text: &str, append: bool) -> StreamResponse {
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: "t".into(),
