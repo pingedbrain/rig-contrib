@@ -9,8 +9,6 @@
     clippy::indexing_slicing
 )]
 
-use std::time::Duration;
-
 use anyhow::{Context as _, ensure};
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SpanData};
@@ -60,18 +58,17 @@ impl Capture {
         })
     }
 
-    /// The finished spans, once one named `name` has ended.
-    async fn spans_after(&self, name: &str) -> anyhow::Result<Vec<SpanData>> {
-        let mut finished = Vec::new();
-        for _ in 0..200 {
-            self.telemetry.force_flush()?;
-            let spans = self.spans.get_finished_spans()?;
-            if spans.iter().any(|span| span.name == name) {
-                return Ok(spans);
-            }
-            finished = spans.iter().map(|span| span.name.to_string()).collect();
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    /// The finished spans, once the caller has read the whole response. The
+    /// run's span drops when the run's stream finishes, which happens before
+    /// the body reports end-of-stream to the client. So after a full read the
+    /// span has ended, and a single flush exports it; no polling is needed.
+    fn spans_after_response(&self, name: &str) -> anyhow::Result<Vec<SpanData>> {
+        self.telemetry.force_flush()?;
+        let spans = self.spans.get_finished_spans()?;
+        if spans.iter().any(|span| span.name == name) {
+            return Ok(spans);
         }
+        let finished: Vec<_> = spans.iter().map(|span| span.name.to_string()).collect();
         anyhow::bail!("no `{name}` span ended; finished: {finished:?}")
     }
 }
@@ -101,7 +98,7 @@ async fn a_run_continues_the_callers_trace_in_the_thread_session() -> anyhow::Re
     ensure!(response.status() == 200, "status {}", response.status());
     response.text().await?;
 
-    let spans = capture.spans_after("ag_ui.run").await?;
+    let spans = capture.spans_after_response("ag_ui.run")?;
     let run = spans
         .iter()
         .find(|span| span.name == "ag_ui.run")
