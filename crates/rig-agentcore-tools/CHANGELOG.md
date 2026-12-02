@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.12 (2026-12-02)
 
 - Fix: a `Browser::start` dropped while it connects now stops the session AWS started, so the session no longer bills until its timeout.
 - Fix: the browser URL policy refuses the same address ranges as `rig-web`, including NAT64, 6to4, Teredo, documentation, benchmarking and `240.0.0.0/4`.

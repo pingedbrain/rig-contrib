@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.12 (2026-12-02)
 
 - Fix: plain tools now honour client cancellation and `max_run_duration`, as agents already did. A cancelled or timed-out tool call frees its concurrency slot.
 - Fix: `max_run_duration` accepts any `Duration`. A value too large to add to the clock means no deadline, instead of a panic on the first agent call.
