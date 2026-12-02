@@ -55,7 +55,7 @@ pub enum WebError {
     /// The HTTP client could not be built from the configuration.
     #[error("could not build the HTTP client: {0}")]
     Client(#[source] reqwest::Error),
-    /// The HTML extraction task failed to finish.
+    /// The HTML extraction or Markdown conversion failed, or its task did not finish.
     #[error("HTML extraction failed")]
     Extract,
     /// A search provider failed.
@@ -71,13 +71,12 @@ impl WebError {
                 ToolErrorKind::InvalidArgs
             }
             Self::HostDenied(_) | Self::Blocked { .. } => ToolErrorKind::PermissionDenied,
-            Self::Dns(_) | Self::Http(_) | Self::BadRedirect | Self::Client(_) => {
-                ToolErrorKind::Network
-            }
+            Self::Dns(_) | Self::Http(_) | Self::BadRedirect => ToolErrorKind::Network,
             Self::Timeout => ToolErrorKind::Timeout,
-            Self::Search(SearchError::MissingKey(_)) => ToolErrorKind::InvalidArgs,
+            // MissingKey, InvalidBaseUrl and BaseUrlCredentials are operator
+            // configuration errors. Rig has no config kind, so they map to provider.
             Self::Search(_) => ToolErrorKind::Provider,
-            Self::TooManyRedirects(_) | Self::ContentType(_) | Self::Extract => {
+            Self::TooManyRedirects(_) | Self::ContentType(_) | Self::Extract | Self::Client(_) => {
                 ToolErrorKind::Other
             }
         }
@@ -137,4 +136,95 @@ pub enum SearchError {
         /// The provider name.
         provider: &'static str,
     },
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use rig_core::tool::ToolErrorKind;
+
+    use super::{SearchError, WebError};
+    use crate::guard::BlockedRange;
+
+    fn reqwest_error() -> reqwest::Error {
+        reqwest::Client::new()
+            .get("http://[::1")
+            .build()
+            .expect_err("a malformed URL fails to build")
+    }
+
+    /// The expected kind of every variant. No wildcard arm: a new variant
+    /// fails to compile here until it has an expected kind.
+    fn expected_kind(error: &WebError) -> ToolErrorKind {
+        match error {
+            WebError::InvalidUrl(_)
+            | WebError::Scheme(_)
+            | WebError::Credentials
+            | WebError::EmptyQuery => ToolErrorKind::InvalidArgs,
+            WebError::HostDenied(_) | WebError::Blocked { .. } => ToolErrorKind::PermissionDenied,
+            WebError::Dns(_) | WebError::Http(_) | WebError::BadRedirect => ToolErrorKind::Network,
+            WebError::Timeout => ToolErrorKind::Timeout,
+            WebError::TooManyRedirects(_)
+            | WebError::ContentType(_)
+            | WebError::Extract
+            | WebError::Client(_) => ToolErrorKind::Other,
+            WebError::Search(search) => search_kind(search),
+        }
+    }
+
+    /// Every search provider error maps to provider. No wildcard arm.
+    fn search_kind(error: &SearchError) -> ToolErrorKind {
+        match error {
+            SearchError::MissingKey(_)
+            | SearchError::InvalidBaseUrl { .. }
+            | SearchError::BaseUrlCredentials { .. }
+            | SearchError::Request { .. }
+            | SearchError::Status { .. }
+            | SearchError::Decode { .. } => ToolErrorKind::Provider,
+        }
+    }
+
+    #[test]
+    fn every_variant_maps_to_the_kind_the_model_sees() {
+        let samples = [
+            WebError::InvalidUrl("x".into()),
+            WebError::Scheme("ftp".into()),
+            WebError::Credentials,
+            WebError::EmptyQuery,
+            WebError::HostDenied("h".into()),
+            WebError::Blocked {
+                host: "h".into(),
+                range: BlockedRange::Loopback,
+            },
+            WebError::Dns("h".into()),
+            WebError::Http(reqwest_error()),
+            WebError::BadRedirect,
+            WebError::Client(reqwest_error()),
+            WebError::TooManyRedirects(5),
+            WebError::ContentType("image/png".into()),
+            WebError::Timeout,
+            WebError::Extract,
+            WebError::Search(SearchError::MissingKey("TAVILY_API_KEY")),
+            WebError::Search(SearchError::InvalidBaseUrl {
+                provider: "SearXNG",
+            }),
+            WebError::Search(SearchError::BaseUrlCredentials {
+                provider: "SearXNG",
+            }),
+            WebError::Search(SearchError::Request {
+                provider: "Tavily",
+                source: reqwest_error(),
+            }),
+            WebError::Search(SearchError::Status {
+                provider: "Tavily",
+                status: 500,
+            }),
+            WebError::Search(SearchError::Decode { provider: "Brave" }),
+        ];
+        for error in samples {
+            let expected = expected_kind(&error);
+            let shown = error.to_string();
+            assert_eq!(error.into_tool_error().kind(), expected, "{shown}");
+        }
+    }
 }
