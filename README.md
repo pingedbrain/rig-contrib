@@ -45,16 +45,20 @@ flowchart LR
     agent --> a2a["rig-a2a<br/>A2A server and client"]
     agent --> mcp["rig-mcp-server<br/>MCP server"]
     agent --> multi["rig-multiagent<br/>swarms and graphs"]
+    agent --> agui["rig-ag-ui<br/>AG-UI server"]
     agent --> agentcore["rig-agentcore<br/>AgentCore Runtime"]
+    agent --> web["rig-web<br/>web fetch and search tools"]
+    agent --> tools["rig-agentcore-tools<br/>code interpreter and browser tools"]
     evals["rig-evals"] -->|runs and scores| agent
     a2a -. traces .-> otel["rig-otel"]
     mcp -. traces .-> otel
+    agui -. traces .-> otel
     agentcore -. traces .-> otel
     otel --> backends["OTLP backends<br/>CloudWatch, Jaeger, Langfuse..."]
 ```
 
-`rig-otel` is the shared piece. With the `otel` feature of `rig-a2a` and
-`rig-mcp-server` (always on in `rig-agentcore`), a call from one agent to another
+`rig-otel` is the shared piece. With the `otel` feature of `rig-a2a`, `rig-ag-ui`
+and `rig-mcp-server` (always on in `rig-agentcore`), a call from one agent to another
 continues the caller's trace and session.
 
 ## Settings across crates

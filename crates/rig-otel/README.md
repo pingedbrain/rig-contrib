@@ -143,7 +143,7 @@ Old to new, for the GenAI metrics:
 | `operation.duration` | `embeddings` | `gen_ai.client.embeddings.duration` |
 | `operation.duration` | `invoke_agent` | `gen_ai.invoke_agent.duration` (one point per run) |
 | `operation.duration` | `execute_tool` | `gen_ai.execute_tool.duration` (one point per tool call) |
-| `operation.duration` | `retrieval` | none recorded. The semantic conventions give retrieval its own metric, `gen_ai.retrieval.duration`, which Rig does not emit yet |
+| `operation.duration` | `retrieval` | `gen_ai.retrieval.duration` (one point per retrieval). The generic `gen_ai.client.operation.duration` is not recorded for it in `Latest`; `Duplicate` keeps the legacy point |
 | `operation.duration` | `rerank`, `transcription`, `image_generation`, `audio_generation` | `gen_ai.client.operation.duration` stays, as the semantic conventions keep it for operations with no dedicated metric. `Latest` records it with the current buckets; `Duplicate` records it with the legacy buckets |
 | `token.usage`, `gen_ai.token.type` `input` | `chat`, `text_completion`, `generate_content` | `gen_ai.client.inference.operation.input_tokens` (per operation) and `gen_ai.client.inference.usage.input_tokens` (counter: use this for totals) |
 | `token.usage`, `gen_ai.token.type` `output` | `chat`, `text_completion`, `generate_content` | `gen_ai.client.inference.operation.output_tokens` and `gen_ai.client.inference.usage.output_tokens` |
