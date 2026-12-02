@@ -657,7 +657,7 @@ impl Tool for SpawnObserve {
         let here = rig_a2a::activated_extensions();
         let there = tokio::spawn(async { rig_a2a::activated_extensions() })
             .await
-            .unwrap_or_default();
+            .map_err(|error| ToolExecutionError::other(format!("spawned task: {error}")))?;
         if let Ok(mut seen) = self.0.lock() {
             seen.push(here);
             seen.push(there);

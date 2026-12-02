@@ -183,7 +183,9 @@ async fn rpc(
                     &params,
                     GetTaskRequest {
                         id,
-                        history_length: body["historyLength"].as_i64().map(|n| n as i32),
+                        history_length: body["historyLength"]
+                            .as_i64()
+                            .and_then(|n| i32::try_from(n).ok()),
                         tenant: None,
                     },
                 )

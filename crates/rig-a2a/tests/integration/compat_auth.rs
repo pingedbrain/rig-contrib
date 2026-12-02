@@ -147,23 +147,43 @@ async fn the_bearer_token_guards_calls_but_not_cards() -> anyhow::Result<()> {
         );
     }
 
-    // Without the token: 401 on both versions.
-    for path in ["", V03_PATH] {
-        let anonymous = RemoteAgent::connect(&format!("{url}{path}")).await?;
-        let refused = anonymous.send("Hi", None).await;
+    // One raw call per path with the given `Authorization` value.
+    async fn call(url: &str, path: &str, auth: Option<&str>) -> anyhow::Result<reqwest::Response> {
+        let mut request = reqwest::Client::new()
+            .post(format!("{url}{path}"))
+            .header("A2A-Version", "1.0")
+            .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {}}));
+        if let Some(auth) = auth {
+            request = request.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        Ok(request.send().await?)
+    }
+
+    // Without a token, or with a wrong one: 401 with the challenge, on both versions.
+    for path in ["/jsonrpc", V03_PATH] {
+        for auth in [None, Some("Bearer guess")] {
+            let refused = call(&url, path, auth).await?;
+            ensure!(
+                refused.status() == reqwest::StatusCode::UNAUTHORIZED,
+                "{path} with {auth:?}: status {}",
+                refused.status()
+            );
+            ensure!(
+                refused.headers().get("www-authenticate").is_some(),
+                "{path} with {auth:?}: no challenge"
+            );
+        }
+    }
+
+    // The scheme is case-insensitive, as RFC 9110 has it: the call passes the guard.
+    for auth in ["bearer s3cret", "BEARER s3cret"] {
+        let passed = call(&url, V03_PATH, Some(auth)).await?;
         ensure!(
-            refused.is_err(),
-            "{path}: call without a token answered: {refused:?}"
+            passed.status() != reqwest::StatusCode::UNAUTHORIZED,
+            "{auth}: refused with status {}",
+            passed.status()
         );
     }
-    let wrong = RemoteAgent::builder(url.clone())
-        .bearer_token("guess")
-        .connect()
-        .await?;
-    ensure!(
-        wrong.send("Hi", None).await.is_err(),
-        "a wrong token is refused"
-    );
 
     // With it: answered.
     for (path, expected) in [("", "v1"), (V03_PATH, "v03")] {

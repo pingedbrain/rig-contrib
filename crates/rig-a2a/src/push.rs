@@ -217,6 +217,8 @@ impl CheckedPushStore {
     }
 
     /// Drop the configs of tasks the task store no longer holds.
+    // ponytail: one task-store read per held task, under the lock. Cost grows with
+    // MAX_PUSH_CONFIGS_TOTAL; keep a set of finished task ids if that cap grows.
     async fn drop_finished(&self, held: &mut Held) -> Result<(), A2AError> {
         let mut gone = Vec::new();
         for task_id in held.per_task.keys() {
@@ -284,12 +286,14 @@ impl PushConfigStore for CheckedPushStore {
         {
             return Err(too_long("token", MAX_PUSH_CONFIG_TOKEN_BYTES));
         }
-        let mut held = self.held.lock().await;
         // Re-saving an existing config replaces it and does not count again.
+        // Read before the lock. A racing save of the same new id can only
+        // over-count it, and `drop_finished` corrects that when the task ends.
         let replacing = match &config.id {
             Some(id) => self.inner.get(&config.task_id, id).await.is_ok(),
             None => false,
         };
+        let mut held = self.held.lock().await;
         if !replacing {
             if held.per_task.get(&config.task_id).copied().unwrap_or(0) >= self.max_per_task {
                 return Err(too_many("for this task", self.max_per_task));
