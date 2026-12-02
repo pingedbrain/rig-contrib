@@ -9,7 +9,7 @@ what a backend needs beyond the spans:
 | | |
 |---|---|
 | **Traces** | OTLP over HTTP to any collector (Jaeger, Grafana Tempo, Honeycomb, Langfuse, Phoenix, AWS CloudWatch), from the standard `OTEL_*` variables. |
-| **Metrics** | `gen_ai.client.operation.duration` and `gen_ai.client.token.usage`, with the semantic conventions' buckets, plus tool and model-request metrics (`rig.tool.*`, `rig.model.*`), read from Rig's spans: no agent code changes. |
+| **Metrics** | `gen_ai.client.operation.duration`, with the legacy duration buckets by default and the semantic conventions' duration buckets under `GenAiSemconv::Latest`, and `gen_ai.client.token.usage`, with the semantic conventions' token buckets in both modes, plus tool and model-request metrics (`rig.tool.*`, `rig.model.*`), read from Rig's spans: no agent code changes. |
 | **Sessions** | `set_session` gives a span and everything under it a `session.id`, which travels as W3C baggage to the services it calls. |
 | **Across processes** | `inject` and `extract` carry `traceparent` and `baggage` in HTTP headers, so an agent calling another (A2A, MCP) makes one trace. |
 
@@ -143,7 +143,7 @@ Old to new, for the GenAI metrics:
 | `operation.duration` | `embeddings` | `gen_ai.client.embeddings.duration` |
 | `operation.duration` | `invoke_agent` | `gen_ai.invoke_agent.duration` (one point per run) |
 | `operation.duration` | `execute_tool` | `gen_ai.execute_tool.duration` (one point per tool call) |
-| `operation.duration` | `retrieval` | none recorded. The semantic conventions give retrieval its own metric, `gen_ai.retrieval.duration`, which Rig does not emit yet |
+| `operation.duration` | `retrieval` | `gen_ai.retrieval.duration` (one point per retrieval). The generic `gen_ai.client.operation.duration` is not recorded for it in `Latest`; `Duplicate` keeps the legacy point |
 | `operation.duration` | `rerank`, `transcription`, `image_generation`, `audio_generation` | `gen_ai.client.operation.duration` stays, as the semantic conventions keep it for operations with no dedicated metric. `Latest` records it with the current buckets; `Duplicate` records it with the legacy buckets |
 | `token.usage`, `gen_ai.token.type` `input` | `chat`, `text_completion`, `generate_content` | `gen_ai.client.inference.operation.input_tokens` (per operation) and `gen_ai.client.inference.usage.input_tokens` (counter: use this for totals) |
 | `token.usage`, `gen_ai.token.type` `output` | `chat`, `text_completion`, `generate_content` | `gen_ai.client.inference.operation.output_tokens` and `gen_ai.client.inference.usage.output_tokens` |
@@ -177,6 +177,44 @@ Spans and metrics carry the instrumentation scope `opentelemetry.instrumentation
 and conversations carry `session.id`: the two things AgentCore Observability and
 AgentCore Evaluations read spans by, so Rig agents show up there like agents of the
 frameworks AWS instruments itself.
+
+### CloudWatch export
+
+Enable the `aws` feature and call `aws_cloudwatch()` from inside a tokio runtime. It signs
+the exports with SigV4 from the standard AWS credential chain and reads the region from the
+standard AWS region chain. The identity needs these IAM actions:
+
+- `xray:PutTraceSegments` for the traces endpoint, `https://xray.REGION.amazonaws.com/v1/traces`.
+- `cloudwatch:PutMetricData` for the metrics endpoint, `https://monitoring.REGION.amazonaws.com/v1/metrics`.
+
+Traces also need CloudWatch Transaction Search enabled on the account.
+
+For AgentCore Observability, also set `OTEL_RESOURCE_ATTRIBUTES` to
+`service.name=YOUR_SERVICE,aws.log.group.names=/aws/bedrock-agentcore/runtimes/RUNTIME_ID`.
+
+```toml
+[dependencies]
+rig-otel = { version = "0.47", features = ["aws"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+```
+
+```rust,no_run
+# #[cfg(feature = "aws")]
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (telemetry, subscriber) = rig_otel::Telemetry::builder()
+        .aws_cloudwatch()
+        .await?
+        .build()?;
+    tracing::subscriber::set_global_default(subscriber)?;
+    // Run the agent here.
+    telemetry.force_flush()?;
+    Ok(())
+}
+# #[cfg(not(feature = "aws"))]
+# fn main() {}
+```
 
 ## Testing
 

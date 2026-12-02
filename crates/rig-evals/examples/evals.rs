@@ -195,9 +195,9 @@ fn scripted_target() -> impl Target {
     })
 }
 
-/// One verdict per case: the judge runs once per trial, in case order.
-fn scripted_judge() -> LlmJudge {
-    let verdicts = (0..6)
+/// One verdict per trial of `cases` cases: the judge runs once per trial.
+fn scripted_judge(cases: usize) -> LlmJudge {
+    let verdicts = (0..cases)
         .map(|_| MockTurn::text(r#"{"score": 0.9, "reasoning": "Polite, correct and on topic."}"#));
     let agent = AgentBuilder::new(MockCompletionModel::from_turns(verdicts)).build();
     LlmJudge::new(agent, RUBRIC).threshold(0.7)
@@ -229,7 +229,8 @@ async fn run(backend: Backend) -> Result<Report> {
     match backend {
         Backend::Scripted => {
             eprintln!("mode: scripted (no key)");
-            Ok(experiment(scripted_target(), scripted_judge(), true)?
+            let cases = Dataset::load(DATASET)?.cases.len();
+            Ok(experiment(scripted_target(), scripted_judge(cases), true)?
                 .run()
                 .await?)
         }

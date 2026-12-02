@@ -8,6 +8,7 @@
 //! turns the agent into a [`DynamicTool`] a Rig agent can call, so a local
 //! agent can delegate to any A2A agent, whatever framework it is written in.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,12 +85,24 @@ enum Link {
 }
 
 /// Options for [`RemoteAgent`]: a bearer token, extensions to activate, and a timeout.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteAgentBuilder {
     base_url: String,
     bearer: Option<String>,
     extensions: Vec<String>,
     timeout: Duration,
+}
+
+// Hand-written so the bearer token never reaches a log line or a panic message.
+impl fmt::Debug for RemoteAgentBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteAgentBuilder")
+            .field("base_url", &self.base_url)
+            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
+            .field("extensions", &self.extensions)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 /// One answer from a remote agent.

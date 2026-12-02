@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in a rig-contrib crate does not work as documented.
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Crate
+      description: Pick the crate. The maintainer adds its label.
+      options:
+        - rig-a2a
+        - rig-ag-ui
+        - rig-mcp-server
+        - rig-multiagent
+        - rig-otel
+        - rig-evals
+        - rig-web
+        - rig-agentcore
+        - rig-agentcore-tools
+        - Other or unsure
+    validations:
+      required: true
+  - type: input
+    id: crate-version
+    attributes:
+      label: rig-contrib version
+      placeholder: "0.47.11"
+    validations:
+      required: true
+  - type: input
+    id: rig-version
+    attributes:
+      label: Rig version
+      placeholder: "0.47.x"
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Code, steps or a failing test. Remove keys and tokens first.
+      render: rust
+  - type: markdown
+    attributes:
+      value: "Never paste API keys, bearer tokens or AWS credentials in this issue."

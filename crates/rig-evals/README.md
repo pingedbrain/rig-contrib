@@ -259,7 +259,8 @@ async fn checked(dataset: Dataset, agent: Agent) -> Result<(), Box<dyn std::erro
 
 A `Sink` receives the report. `JsonFile`, `JunitFile` and `Markdown` (a file, such as
 `$GITHUB_STEP_SUMMARY`, or stdout) are built in; `Report::to_json`, `to_junit` and
-`to_markdown` give the same text. A sink that fails returns its error with the report.
+`to_markdown` give the same text. Every sink runs, even after one fails; the first
+failure is returned with the report.
 
 ## OpenTelemetry
 
