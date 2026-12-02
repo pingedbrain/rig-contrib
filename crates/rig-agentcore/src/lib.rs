@@ -815,7 +815,9 @@ struct WsRequest {
 /// `GET /ws`: a WebSocket where each text message is one `/invocations` body
 /// and the answer comes back as frames carrying the same events as the
 /// server-sent ones, plus `session_id` and `message_type`. Each message is
-/// limited to `max_request_bytes`.
+/// limited to `max_request_bytes`. A client that reads slowly does not slow
+/// the run: its events queue in memory until the run ends or
+/// `max_run_duration` stops it.
 async fn socket(
     State(app): State<AgentCoreApp>,
     headers: HeaderMap,
@@ -893,6 +895,7 @@ async fn converse(
                             session,
                             events: events(app.clone(), run, true),
                             pending: String::new(),
+                            flush_at: None,
                             stashed: None,
                         });
                     }
@@ -922,6 +925,9 @@ struct Running {
     /// Text read but not yet sent. It lives here, not in [`next_event`], so a
     /// call that is dropped mid-gather loses nothing.
     pending: String,
+    /// When `pending` is sent. Kept here, not as a sleep in [`next_event`], so
+    /// a call dropped by a client ping does not push the deadline back.
+    flush_at: Option<tokio::time::Instant>,
     /// An event read while text was gathered, sent on the next call.
     stashed: Option<serde_json::Value>,
 }
@@ -953,7 +959,8 @@ const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Waits forever when no run is in flight; the caller's condition rules that out.
 ///
 /// Cancel-safe: the caller may drop this future at any await point. Text is
-/// kept in [`Running::pending`] as soon as it is read.
+/// kept in [`Running::pending`] as soon as it is read, and its deadline in
+/// [`Running::flush_at`].
 async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> {
     let Some(run) = running else {
         return std::future::pending().await;
@@ -964,15 +971,19 @@ async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> 
             None => run.events.recv().await?,
         };
         match text_of(&event) {
-            Some(text) => run.pending.push_str(text),
+            Some(text) => {
+                run.pending.push_str(text);
+                run.flush_at = Some(tokio::time::Instant::now() + TEXT_WINDOW);
+            }
             None => return Some(frame(&event, &run.session)),
         }
     }
-    let window = tokio::time::sleep(TEXT_WINDOW);
-    tokio::pin!(window);
+    let flush_at = *run
+        .flush_at
+        .get_or_insert_with(|| tokio::time::Instant::now() + TEXT_WINDOW);
     while run.pending.len() < TEXT_FRAME_BYTES && run.stashed.is_none() {
         tokio::select! {
-            () = &mut window => break,
+            () = tokio::time::sleep_until(flush_at) => break,
             next = run.events.recv() => match next {
                 None => break,
                 Some(next) => match text_of(&next) {
@@ -982,6 +993,7 @@ async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> 
             },
         }
     }
+    run.flush_at = None;
     let text = std::mem::take(&mut run.pending);
     Some(frame(&json!({"text": text}), &run.session))
 }

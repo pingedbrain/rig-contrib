@@ -434,46 +434,108 @@ async fn a_dropped_client_releases_its_slot_for_the_next_run() {
     );
 }
 
+/// A tool that waits for the test to open it. Each open lets the next turn's
+/// text stream, so the test controls when each run of deltas arrives.
+struct Gate(Arc<Notify>);
+
+impl Tool for Gate {
+    const NAME: &'static str = "gate";
+    type Args = Value;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Waits until the test opens it".into()
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    async fn call(&self, _: &mut ToolContext, _: Self::Args) -> Result<String, Self::Error> {
+        self.0.notified().await;
+        Ok("open".into())
+    }
+}
+
 #[tokio::test]
 async fn pings_during_a_streamed_run_lose_no_deltas() {
-    const DELTAS: usize = 2_000;
-    let deltas: Vec<MockStreamEvent> = (0..DELTAS)
+    const TURNS: usize = 20;
+    const DELTAS_PER_TURN: usize = 50;
+    let mut turns = Vec::new();
+    for turn in 0..TURNS {
+        let mut events: Vec<MockStreamEvent> = (turn * DELTAS_PER_TURN
+            ..(turn + 1) * DELTAS_PER_TURN)
+            .map(|index| MockStreamEvent::text(format!("{index},")))
+            .collect();
+        events.push(MockStreamEvent::tool_call(
+            format!("call-{turn}"),
+            "gate",
+            json!({}),
+        ));
+        events.push(MockStreamEvent::final_response_with_default_usage());
+        turns.push(events);
+    }
+    let last: Vec<MockStreamEvent> = (TURNS * DELTAS_PER_TURN..(TURNS + 1) * DELTAS_PER_TURN)
         .map(|index| MockStreamEvent::text(format!("{index},")))
+        .chain([MockStreamEvent::final_response_with_default_usage()])
         .collect();
-    let mut turn = deltas;
-    turn.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([turn]);
-    let address = serve(AgentCoreApp::new(AgentBuilder::new(model).build())).await;
+    turns.push(last);
+    let model = MockCompletionModel::from_stream_turns(turns);
+    let gate = Arc::new(Notify::new());
+    let agent = AgentBuilder::new(model)
+        .tool(Gate(Arc::clone(&gate)))
+        .default_max_turns(TURNS + 2)
+        .build();
+    let address = serve(AgentCoreApp::new(agent)).await;
     let mut socket = connect(address, None).await;
-
     send(&mut socket, json!({"prompt": "stream"}).to_string()).await;
+
     let mut text = String::new();
+    let mut text_frames = 0_usize;
     let mut ended = false;
-    let mut frames = 0_usize;
-    timeout(WAIT, async {
+    // A turn whose text was lost sends no frame, so the gate also opens on a timer.
+    let mut opened = tokio::time::Instant::now();
+    timeout(Duration::from_secs(20), async {
         while !ended {
-            // A ping or a message during the run, as a client would send.
-            socket.send(Message::Ping(vec![1].into())).await.unwrap();
-            if let Ok(Some(Ok(Message::Text(body)))) =
-                timeout(Duration::from_millis(1), socket.next()).await
-            {
-                let frame: Value = serde_json::from_str(body.as_str()).unwrap();
-                frames += 1;
-                match frame.get("message_type").and_then(Value::as_str) {
-                    Some("agent_text") => {
-                        text.push_str(frame.get("text").and_then(Value::as_str).unwrap());
-                    }
-                    Some("agent_response") => ended = true,
-                    other => panic!("unexpected frame {other:?}: {frame}"),
+            // Once the first text arrives, ping the whole run, as a client would.
+            if text_frames > 0 {
+                socket.send(Message::Ping(vec![1].into())).await.unwrap();
+            }
+            if opened.elapsed() >= Duration::from_millis(100) {
+                gate.notify_one();
+                opened = tokio::time::Instant::now();
+            }
+            let Ok(Some(Ok(Message::Text(body)))) =
+                timeout(Duration::from_millis(15), socket.next()).await
+            else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(body.as_str()).unwrap();
+            match frame.get("message_type").and_then(Value::as_str) {
+                Some("agent_text") => {
+                    text_frames += 1;
+                    text.push_str(frame.get("text").and_then(Value::as_str).unwrap());
+                    // Open the next turn's gate: its deltas gather while pings land.
+                    gate.notify_one();
+                    opened = tokio::time::Instant::now();
                 }
+                Some("agent_response") => ended = true,
+                other => panic!("unexpected frame {other:?}: {frame}"),
             }
         }
     })
     .await
-    .expect("the run ended");
+    .unwrap_or_else(|_| {
+        panic!(
+            "the run did not end: {text_frames} agent_text frames, {} bytes",
+            text.len()
+        )
+    });
 
-    let expected: String = (0..DELTAS).map(|index| format!("{index},")).collect();
-    assert!(frames > 1, "the run sent no text frames");
+    let total = (TURNS + 1) * DELTAS_PER_TURN;
+    let expected: String = (0..total).map(|index| format!("{index},")).collect();
+    assert!(text_frames > TURNS, "only {text_frames} agent_text frames");
     assert!(
         text == expected,
         "a streamed delta was lost or reordered: got {} bytes, want {}",

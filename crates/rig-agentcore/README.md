@@ -147,6 +147,8 @@ and `/ping`. It needs no setting.
   Pings are answered during a run.
 - A message over `max_request_bytes` gets an error frame, and the connection closes.
 - A `/ws` client that disconnects cancels the agent's run. A reply that has finished is still saved.
+  A client that reads slowly does not slow the run: its events queue in memory until the run
+  ends or `max_run_duration` stops it.
   An `/invocations` stream that disconnects does not cancel its run; it runs until it ends or
   `max_run_duration` stops it. Changing that is tracked in [#98](https://github.com/pingedbrain/rig-contrib/issues/98).
 - Open sockets are not capped and have no idle timeout. Bound the runs with
