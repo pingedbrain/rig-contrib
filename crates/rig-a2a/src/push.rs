@@ -217,6 +217,8 @@ impl CheckedPushStore {
     }
 
     /// Drop the configs of tasks the task store no longer holds.
+    // ponytail: one task-store read per held task, under the lock. Cost grows with
+    // MAX_PUSH_CONFIGS_TOTAL; keep a set of finished task ids if that cap grows.
     async fn drop_finished(&self, held: &mut Held) -> Result<(), A2AError> {
         let mut gone = Vec::new();
         for task_id in held.per_task.keys() {
@@ -454,6 +456,35 @@ mod tests {
             store.save(over_token).await.is_err(),
             "token one byte over the cap"
         );
+    }
+
+    /// Concurrent saves and deletes keep the counts in step with the store
+    /// and inside the caps: the check and the write happen under one lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_saves_and_deletes_keep_the_caps() {
+        let tasks = Arc::new(InMemoryTaskStore::new());
+        tasks.create(task("t1", TaskState::Working)).await.unwrap();
+        let store = Arc::new(wrapper(Arc::clone(&tasks)).with_limits(3, 3));
+        let mut workers = Vec::new();
+        for n in 0..40 {
+            let store = Arc::clone(&store);
+            workers.push(tokio::spawn(async move {
+                let mut saved = config("t1");
+                saved.id = Some(format!("c{}", n % 6));
+                // Refusals are expected at the cap; only the invariants matter.
+                let _ = store.save(saved).await;
+                let _ = store.delete("t1", &format!("c{}", n % 4)).await;
+            }));
+        }
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        let stored = store.list("t1").await.unwrap().len();
+        let held = store.held.lock().await;
+        assert!(stored <= 3, "per-task cap exceeded: {stored}");
+        assert!(held.total <= 3, "total cap exceeded: {}", held.total);
+        assert_eq!(held.per_task.get("t1").copied().unwrap_or(0), stored);
+        assert_eq!(held.total, stored);
     }
 
     #[test]
