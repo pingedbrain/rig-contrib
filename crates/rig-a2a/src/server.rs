@@ -498,7 +498,7 @@ impl<S: TaskStore> A2aServer<S> {
             &format!("{}{V03_PATH}", self.url),
             self.bearer.is_some(),
         );
-        let expected: Option<Arc<str>> = self.bearer.map(|token| format!("Bearer {token}").into());
+        let expected: Option<Arc<str>> = self.bearer.map(Arc::from);
         let auth = axum::middleware::from_fn_with_state(expected, guard);
         // The echo sits inside the guard, so a 401 from it is never echoed.
         let calls = axum::Router::new()
@@ -679,13 +679,24 @@ async fn guard(State(expected): State<Option<Arc<str>>>, request: Request, next:
         .and_then(|value| value.to_str().ok());
     match (expected.as_deref(), given) {
         (None, _) => next.run(request).await,
-        (Some(expected), Some(given)) if same(expected, given) => next.run(request).await,
+        (Some(expected), Some(given)) if bearer_matches(given, expected) => next.run(request).await,
         _ => (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
         )
             .into_response(),
     }
+}
+
+/// Whether `given` is `Bearer <token>` with `token` as expected. The scheme
+/// is compared without case. The scheme and token are separated by
+/// whitespace; spaces around the token are ignored. The token is compared in
+/// constant time for equal lengths; the length is not hidden.
+fn bearer_matches(given: &str, token: &str) -> bool {
+    let Some((scheme, value)) = given.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && same(value.trim(), token)
 }
 
 /// Compares in time independent of where the strings differ.

@@ -410,22 +410,40 @@ async fn a_rig_agent_uses_the_served_tools_through_rig_rmcp() -> anyhow::Result<
     Ok(())
 }
 
-/// A tool that never returns, so an agent run using it holds its slot. Each
-/// entry bumps the count the receiver from [`Hang::new`] watches.
+/// A tool that never returns, so a call using it holds its slot. Each entry
+/// bumps the count the receiver from [`Hang::new`] watches; each drop of a
+/// pending call bumps the count [`Hang::released`] watches.
 #[derive(Clone)]
 struct Hang {
     entered: Arc<watch::Sender<usize>>,
+    released: Arc<watch::Sender<usize>>,
+}
+
+/// Counts the drop of a pending [`Hang`] call, even when it is cancelled.
+struct Release(Arc<watch::Sender<usize>>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count += 1);
+    }
 }
 
 impl Hang {
     fn new() -> (Self, watch::Receiver<usize>) {
         let (entered, receiver) = watch::channel(0);
+        let (released, _) = watch::channel(0);
         (
             Self {
                 entered: Arc::new(entered),
+                released: Arc::new(released),
             },
             receiver,
         )
+    }
+
+    /// A receiver for how many pending calls have been dropped.
+    fn released(&self) -> watch::Receiver<usize> {
+        self.released.subscribe()
     }
 }
 
@@ -438,6 +456,18 @@ async fn entered_times(entered: &mut watch::Receiver<usize>, count: usize) -> an
     .await
     .context("the tool was not entered in time")?
     .map_err(|_| anyhow::anyhow!("the hang tool was dropped"))?;
+    Ok(())
+}
+
+/// Wait until `count` pending calls have been dropped, or fail after 5 s.
+async fn released_times(released: &mut watch::Receiver<usize>, count: usize) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        released.wait_for(|drops| *drops >= count),
+    )
+    .await
+    .context("the hung call was not dropped in time")?
+    .map_err(|_| anyhow::anyhow!("the release watch was closed"))?;
     Ok(())
 }
 
@@ -457,6 +487,7 @@ impl Tool for Hang {
 
     async fn call(&self, _: &mut ToolContext, _: Value) -> Result<String, Self::Error> {
         self.entered.send_modify(|entries| *entries += 1);
+        let _release = Release(Arc::clone(&self.released));
         std::future::pending().await
     }
 }
@@ -475,9 +506,13 @@ fn hanging_agent(runs: usize, hang: Hang) -> Agent {
         .build()
 }
 
-#[tokio::test]
+// The current-thread flavour is required: the test relies on the cancelled
+// call's slot being released before the test task resumes, which holds only
+// when both tasks share one thread.
+#[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_call_stops_its_run_and_frees_its_slot() -> anyhow::Result<()> {
     let (hang, mut entered) = Hang::new();
+    let mut released = hang.released();
     let server = McpServer::new("test")
         .agent(hanging_agent(2, hang))
         .max_concurrent_calls(1);
@@ -498,6 +533,9 @@ async fn a_cancelled_call_stops_its_run_and_frees_its_slot() -> anyhow::Result<(
     ensure!(format!("{busy:?}").contains("busy"), "{busy:?}");
 
     first.cancel(None).await?;
+    // The cancelled run is dropped before its slot is given back, and the
+    // single-threaded test runtime does both before this task resumes.
+    released_times(&mut released, 1).await?;
     // The cancelled run let go of its slot: this call is not busy, so it
     // runs and enters the tool (it never returns, so it cannot finish first).
     let third = client.call_tool(call("slow", json!({"message": "three"})));
@@ -508,6 +546,95 @@ async fn a_cancelled_call_stops_its_run_and_frees_its_slot() -> anyhow::Result<(
         }
         entries = entered_times(&mut entered, 2) => entries?,
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hung_plain_tool_is_stopped_by_the_deadline_and_frees_its_slot() -> anyhow::Result<()> {
+    let (hang, _) = Hang::new();
+    let server = McpServer::new("test")
+        .tool(hang)
+        .max_concurrent_calls(1)
+        .max_run_duration(std::time::Duration::from_millis(300));
+    let (client, _) = connect(server).await?;
+    for _ in 0..2 {
+        // Each call gets the slot back once the previous one times out, so
+        // neither is reported as busy.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call_tool(call("hang", json!({}))),
+        )
+        .await
+        .context("the deadline did not end the hung tool")??;
+        ensure!(result.is_error == Some(true), "{result:?}");
+        ensure!(
+            format!("{result:?}").contains("longer than allowed"),
+            "{result:?}"
+        );
+    }
+    Ok(())
+}
+
+// Current-thread for the same ordering reason as the agent cancellation test.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_plain_tool_call_frees_its_slot() -> anyhow::Result<()> {
+    let (hang, mut entered) = Hang::new();
+    let mut released = hang.released();
+    let (client, _) = connect(McpServer::new("test").tool(hang).max_concurrent_calls(1)).await?;
+
+    let first = client
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(Request::new(call("hang", json!({})))),
+            PeerRequestOptions::no_options(),
+        )
+        .await?;
+    entered_times(&mut entered, 1).await?;
+    first.cancel(None).await?;
+    released_times(&mut released, 1).await?;
+
+    // The slot is free again, so this call enters the tool rather than
+    // getting "busy" back.
+    let third = client.call_tool(call("hang", json!({})));
+    tokio::pin!(third);
+    tokio::select! {
+        result = &mut third => {
+            anyhow::bail!("the third call got no slot and returned: {result:?}");
+        }
+        entries = entered_times(&mut entered, 2) => entries?,
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_huge_run_duration_means_no_deadline_for_plain_tools() -> anyhow::Result<()> {
+    let (client, _) = connect(
+        McpServer::new("test")
+            .tool(Add)
+            .max_run_duration(std::time::Duration::MAX),
+    )
+    .await?;
+    let result = client
+        .call_tool(call("add", json!({"a": 1, "b": 2})))
+        .await?;
+    ensure!(result.is_error != Some(true), "{result:?}");
+    ensure!(format!("{result:?}").contains('3'), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_huge_run_duration_means_no_deadline() -> anyhow::Result<()> {
+    let (agent, _) = streaming_agent("Rig helper", &[&["hello"]]);
+    let (client, _) = connect(
+        McpServer::new("test")
+            .agent(agent)
+            .max_run_duration(std::time::Duration::MAX),
+    )
+    .await?;
+    let result = client
+        .call_tool(call("rig_helper", json!({"message": "hi"})))
+        .await?;
+    ensure!(result.is_error != Some(true), "{result:?}");
+    ensure!(format!("{result:?}").contains("hello"), "{result:?}");
     Ok(())
 }
 

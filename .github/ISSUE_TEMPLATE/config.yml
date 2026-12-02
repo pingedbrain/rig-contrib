@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Rig core issues
+    url: https://github.com/0xPlaygrounds/rig/issues
+    about: Bugs and features in Rig itself go to Rig's tracker.
