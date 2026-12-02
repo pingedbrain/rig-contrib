@@ -1,0 +1,37 @@
+name: New crate
+description: Propose a new crate in this repository.
+labels: ["enhancement"]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Crate name
+      description: The name must not be a rig-* name already claimed on crates.io.
+      placeholder: "rig-example"
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: What the crate does, in two or three sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: why-separate
+    attributes:
+      label: Why not an existing crate or Rig
+      description: Explain why this is not part of an existing crate here, or of Rig itself.
+    validations:
+      required: true
+  - type: input
+    id: upstream
+    attributes:
+      label: Upstream SDK or spec
+      description: The official SDK or protocol spec the crate builds on, if any.
+  - type: input
+    id: maintainer
+    attributes:
+      label: Who will maintain it
+    validations:
+      required: true
