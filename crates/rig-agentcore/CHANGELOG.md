@@ -8,6 +8,7 @@ Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 - Docs: an `/invocations` stream that disconnects does not cancel its run, while `/ws` does. Changing it is tracked for 0.48 (#98).
 - Docs: `record_content` on the app overrides the agent's setting, unlike `rig-ag-ui`. `record_content_from_agent()` lets the agent's setting apply when the app is unset.
 - Docs: `max_request_bytes` also bounds a `/ws` message.
+- Docs: the default for an unset app (whether it follows the agent's content setting) is open for 0.48 (#98).
 
 ## 0.47.11 (2026-12-01)
 
