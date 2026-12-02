@@ -92,10 +92,7 @@ impl McpServer {
     /// [`BuildError::DuplicateResource`] when two resources share a URI, or
     /// [`BuildError::DuplicatePrompt`] when two prompts share a name.
     pub fn into_router(self) -> Result<axum::Router, BuildError> {
-        let expected: Option<Arc<str>> = self
-            .bearer
-            .as_ref()
-            .map(|token| format!("Bearer {token}").into());
+        let expected: Option<Arc<str>> = self.bearer.as_deref().map(Into::into);
         let mut config = StreamableHttpServerConfig::default()
             .with_max_request_body_bytes(self.max_request_bytes);
         if let Some(hosts) = self.allowed_hosts.clone() {
@@ -135,13 +132,22 @@ async fn guard(State(expected): State<Option<Arc<str>>>, request: Request, next:
         .and_then(|value| value.to_str().ok());
     match (expected.as_deref(), given) {
         (None, _) => next.run(request).await,
-        (Some(expected), Some(given)) if same(expected, given) => next.run(request).await,
+        (Some(token), Some(given)) if bearer_matches(given, token) => next.run(request).await,
         _ => (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
         )
             .into_response(),
     }
+}
+
+/// Whether `given` is `Bearer <token>`. The scheme is case-insensitive, and
+/// whitespace around the scheme and token is ignored.
+fn bearer_matches(given: &str, token: &str) -> bool {
+    let Some((scheme, value)) = given.trim().split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && same(value.trim(), token)
 }
 
 /// Compares in time independent of where the strings differ.
@@ -151,4 +157,19 @@ fn same(a: &str, b: &str) -> bool {
             .zip(b.bytes())
             .fold(0, |acc, (x, y)| acc | (x ^ y))
             == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bearer_matches;
+
+    #[test]
+    fn the_scheme_is_case_insensitive_and_the_token_exact() {
+        assert!(bearer_matches("Bearer s3cret", "s3cret"));
+        assert!(bearer_matches("bearer s3cret", "s3cret"));
+        assert!(bearer_matches("BEARER  s3cret ", "s3cret"));
+        assert!(!bearer_matches("Bearer s3cret!", "s3cret"));
+        assert!(!bearer_matches("Basic s3cret", "s3cret"));
+        assert!(!bearer_matches("s3cret", "s3cret"));
+    }
 }

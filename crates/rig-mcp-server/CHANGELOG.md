@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Fix: plain tools now honour client cancellation and `max_run_duration`, as agents already did. A cancelled or timed-out tool call frees its concurrency slot.
+- Fix: `max_run_duration` accepts any `Duration`. A value too large to add to the clock means no deadline, instead of a panic on the first agent call.
+- Fix: the template matcher memoises failed states, so a URI against adjacent variables no longer takes time that grows with the variable count. Matches are unchanged.
+- Fix: the bearer scheme is matched case-insensitively, and whitespace around the scheme and token is ignored.
+- Add `agent_presented`, `typed_agent_presented` and `binary_resource_presented`.
+- Docs: `max_sessions` and `history_store` each replace the other; the last call wins.
+- Docs: the first example's dependency list includes `rig-agent` and `rig-core`.
+
 Versions follow Rig's: rig-mcp-server 0.47.x works with Rig 0.47.
 
 ## 0.47.11 (2026-12-01)

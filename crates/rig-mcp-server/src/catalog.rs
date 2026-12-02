@@ -100,7 +100,8 @@ pub(crate) fn parse(template: &str) -> Option<Vec<Piece>> {
 /// the URI as sent; the values are decoded only once it has matched.
 pub(crate) fn matches(pieces: &[Piece], uri: &str) -> Option<TemplateVars> {
     let mut raw = HashMap::new();
-    if !match_from(pieces, uri, &mut raw) {
+    let mut failed = HashSet::new();
+    if !match_from(pieces, 0, uri, 0, &mut raw, &mut failed) {
         return None;
     }
     let mut vars = HashMap::with_capacity(raw.len());
@@ -124,32 +125,51 @@ fn escapes_are_well_formed(value: &str) -> bool {
     })
 }
 
-// ponytail: each variable tries every length it could take, so a match is O(n^2)
-// in the URI length in the worst case. Bounded by the request size limit. Upgrade
-// to a single-pass matcher if templates ever get many variables.
-fn match_from(pieces: &[Piece], text: &str, vars: &mut HashMap<String, String>) -> bool {
-    let Some((first, rest)) = pieces.split_first() else {
-        return text.is_empty();
+/// Matches `pieces` against `uri` from byte `at`. A failed (piece, offset) state
+/// is remembered, so each state is explored once: at most pieces × length
+/// states, each scanning at most one segment. A variable tries its longest value
+/// first, so the match is the same one a plain backtracking search finds.
+///
+/// ponytail: worst case is O(pieces × length²), about 4M steps for a 2 KB URI.
+/// Upgrade to a set-of-offsets DP if templates ever run on long URIs.
+fn match_from(
+    pieces: &[Piece],
+    index: usize,
+    uri: &str,
+    at: usize,
+    vars: &mut HashMap<String, String>,
+    failed: &mut HashSet<(usize, usize)>,
+) -> bool {
+    let Some(piece) = pieces.get(index) else {
+        return at == uri.len();
     };
-    match first {
-        Piece::Literal(literal) => text
-            .strip_prefix(literal.as_str())
-            .is_some_and(|tail| match_from(rest, tail, vars)),
+    if failed.contains(&(index, at)) {
+        return false;
+    }
+    let Some(text) = uri.get(at..) else {
+        return false;
+    };
+    let found = match piece {
+        Piece::Literal(literal) => {
+            text.starts_with(literal.as_str())
+                && match_from(pieces, index + 1, uri, at + literal.len(), vars, failed)
+        }
         Piece::Var(name) => {
             let limit = text.find('/').unwrap_or(text.len());
-            // Longest value first; every end is a char boundary.
-            let ends: Vec<usize> = text
-                .char_indices()
-                .map(|(index, c)| index + c.len_utf8())
-                .take_while(|&end| end <= limit)
-                .collect();
-            ends.into_iter().rev().any(|end| {
-                let (value, tail) = text.split_at(end);
-                vars.insert(name.clone(), value.to_owned());
-                match_from(rest, tail, vars)
+            let ends = text.split_at(limit).0.char_indices().rev();
+            ends.map(|(i, c)| i + c.len_utf8()).any(|end| {
+                let found = match_from(pieces, index + 1, uri, at + end, vars, failed);
+                if found {
+                    vars.insert(name.clone(), text.split_at(end).0.to_owned());
+                }
+                found
             })
         }
+    };
+    if !found {
+        failed.insert((index, at));
     }
+    found
 }
 
 #[cfg(test)]
@@ -164,5 +184,22 @@ mod tests {
         assert_eq!(vars.get("lon"), Some("-2"));
         assert!(matches(&pieces, "geo://1/2/3").is_none());
         assert!(matches(&pieces, "geo:///2").is_none());
+    }
+
+    #[test]
+    fn adjacent_variables_take_the_longest_first() {
+        let pieces = parse("x://{a}{b}").expect("valid");
+        let vars = matches(&pieces, "x://xyz").expect("matches");
+        assert_eq!(vars.get("a"), Some("xy"));
+        assert_eq!(vars.get("b"), Some("z"));
+    }
+
+    #[test]
+    fn pathological_adjacent_variables_fail_fast() {
+        let pieces = parse("memo://{a}{b}{c}x").expect("valid");
+        let uri = format!("memo://{}", "a".repeat(4000));
+        let started = std::time::Instant::now();
+        assert!(matches(&pieces, &uri).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

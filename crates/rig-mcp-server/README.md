@@ -12,6 +12,8 @@ Dependencies for the first example:
 
 ```toml
 [dependencies]
+rig-agent = "0.47"
+rig-core = "0.47"
 rig-mcp-server = "0.47"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
