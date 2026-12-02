@@ -14,10 +14,12 @@ Run these before you push. They match the `rust` job in CI.
 
 ```sh
 cargo fmt --all --check
-cargo clippy -p <crate> --all-targets --all-features -- -D warnings
+cargo clippy -p <crate> --all-targets -- -D warnings
 cargo test -p <crate> --all-features
 RUSTDOCFLAGS=-D warnings cargo doc -p <crate> --no-deps --all-features
 ```
+
+These are similar to CI. CI runs Clippy on the whole workspace, with and without `--all-features`.
 
 ## What CI runs
 
@@ -41,7 +43,7 @@ Items marked **CI** are enforced by a job above. The others are review rules.
 - **CI** The crate is under `crates/` and builds, passes Clippy and its tests, and packages.
 - **CI** Public API changes pass cargo-semver-checks (see below).
 - Version, edition, rust-version, license and repository come from `[workspace.package]`. `[lints] workspace = true` is set.
-- `README.md` is compiled as a doctest (`#[doc = include_str!("../README.md")]`), and the crate has a `LICENSE` file.
+- The crate has a `LICENSE` file. For new crates, `README.md` is compiled as a doctest (`#[doc = include_str!("../README.md")]`). rig-web and rig-agentcore-tools do not do this yet.
 - `CHANGELOG.md` has `## Unreleased` with "First release." under it.
 - Every public type implements `Debug`. Public error enums are `#[non_exhaustive]`, named `<Domain>Error`.
 - HTTP servers have a body limit, a run deadline and a concurrency cap, each with a `DEFAULT_*` constant.
@@ -50,16 +52,16 @@ Items marked **CI** are enforced by a job above. The others are review rules.
 
 ## Tests
 
-- Unit tests sit in a `tests.rs` next to the module, included with `#[cfg(test)] mod tests;`.
+- Unit tests: most modules use a `tests.rs` file next to them, included with `#[cfg(test)] mod tests;`. A small module may use an inline `mod tests`.
 - Integration tests use one binary per crate: `tests/integration/main.rs`, plus one module per topic. A second binary needs a reason in its first line (see `crates/rig-ag-ui/tests/otel.rs`). CI does not check the layout.
 - Use `rig_core::test_utils::MockCompletionModel` for model calls. Tests need no keys.
-- Live tests are `#[ignore = "live <service>: set <VAR>"]`. Each one checks its variable at the start, prints a `skipped:` line and returns when it is unset (see `crates/rig-agentcore-tools/tests/integration/live.rs`). Run them with `-- --ignored`. CI never runs them.
-- Bind test servers to port 0. Wait on a signal, or poll with a deadline, instead of sleeping.
+- New live tests are `#[ignore = "live <service>: set <VAR>"]`. Each one checks its variable at the start, prints a `skipped:` line and returns when it is unset (see `crates/rig-agentcore-tools/tests/integration/live.rs`). Run them with `-- --ignored`. CI never runs them. The rig-evals AgentCore live test predates this rule. It is being aligned in the rig-evals Wave 1 PR.
+- Bind test servers to port 0. Do not sleep to wait for a server or another task. Wait on a signal, or poll with a deadline.
 
 ## Examples
 
 - A keyless example runs once in `ci/examples.sh`. Add it there and make it print a marker line; the script fails if the marker is missing. The script removes model keys and `RIG_MODEL` from the environment first.
-- Live examples read keys from the environment and never print them. `RIG_MODEL=opencode-go/<model>` uses OpenCode Go with `OPENCODE_GO_API_KEY`. Any other `RIG_MODEL` uses OpenRouter with `OPENROUTER_API_KEY` (see `crates/rig-agentcore/examples/serve.rs`).
+- Live examples read keys from the environment and never print them. `RIG_MODEL=opencode-go/<model>` uses OpenCode Go with `OPENCODE_GO_API_KEY`. Any other `RIG_MODEL` uses OpenRouter with `OPENROUTER_API_KEY`. `OPENROUTER_MODEL` is read when `RIG_MODEL` is unset (see `crates/rig-agentcore/examples/serve.rs`).
 
 ## Versions and breaking changes
 

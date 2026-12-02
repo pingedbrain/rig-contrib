@@ -1,3 +1,3 @@
-# Each change needs an owner review. The maintainer owns every path today.
-# Add a per-crate line when someone else owns a crate: /crates/rig-web/ @pingedbrain @owner
+# Review is requested from the maintainer for every path today.
+# Add a per-crate line when another owner reviews a crate: /crates/rig-web/ @pingedbrain @owner
 * @pingedbrain

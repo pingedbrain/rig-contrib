@@ -18,7 +18,7 @@ Runtime edges between workspace crates. Dev-dependencies are left out.
 - Tool crates (rig-web, rig-agentcore-tools) give agents tools.
 - rig-otel holds the telemetry setup that the serving crates use.
 
-Each crate follows Rig's lints and conventions, so it could move into Rig's repository as it is. There is no shared runtime crate yet (see Planned).
+Each crate follows Rig's lints and conventions. There is no shared runtime crate yet (see Planned).
 
 ## Layers in a serving crate
 
@@ -34,7 +34,7 @@ Keep the layers in separate modules, so a protocol change touches layer 1 and th
 |---|---|
 | Builders | `Type::new(agent)` plus `#[must_use]` setters, then `into_router()` or a run method. |
 | Limits | Each default is a `pub const DEFAULT_*`; the README's settings table lists them. Use the protocol's name for a limit, with `#[doc(alias)]` to the shared name (`max_sessions`, `max_concurrent_tasks`). |
-| Security | The bearer token is optional (`bearer_token`). Request bodies are capped: `RequestBodyLimitLayer` in rig-a2a and rig-ag-ui, `max_request_bytes` in rig-mcp-server. Host checks: rig-mcp-server accepts `localhost` by default. rig-a2a and rig-ag-ui check `Host` only when `allowed_hosts` is set. |
+| Security | The bearer token is optional (`bearer_token`). Request bodies are capped: `RequestBodyLimitLayer` in rig-a2a and rig-ag-ui, `max_request_bytes` in rig-mcp-server. The bearer check in rig-ag-ui compares the token in constant time, with a case-insensitive scheme. Host checks: rig-mcp-server accepts `localhost` by default. rig-a2a and rig-ag-ui check `Host` only when `allowed_hosts` is set. |
 | Errors in Rust | Public error enums are `#[non_exhaustive]`, named `<Domain>Error`, and built with thiserror. Foreign errors are kept as `source`. Some older enums do not follow this yet. |
 | Tool errors | Map each error to a `ToolErrorKind` (rig-web `src/error.rs`). Keep AWS and HTTP details in `source`, not in the text the model sees. |
 | Telemetry | With the `otel` feature, a request continues the caller's W3C trace (rig-a2a `src/otel.rs`). `rig_otel::set_session` sets `session.id`. rig-agentcore records content only when `record_content` is true (default false). |
@@ -58,9 +58,9 @@ None of this exists yet. Do not rely on it.
 
 - `rig-contrib-testkit`: an unpublished dev-dependency with shared guard tests and mock-model helpers.
 - `[workspace.dependencies]`: shared dependency versions. Today each crate declares its own.
-- A loopback Host default for every HTTP server. Today only rig-mcp-server has one. rig-a2a and rig-ag-ui are planned for 0.48 (#98).
-- Shared otel helpers in rig-otel, used by the server crates (AgentCore session header, trace continuation, CloudWatch export). Today each crate has its own.
-- A constant-time bearer check with a case-insensitive scheme. Today rig-a2a compares the exact string `Bearer <token>`.
+- A loopback Host default for every HTTP server. Today only rig-mcp-server has one. rig-ag-ui's default is in #98, section "Also planned for 0.48", and rig-a2a is in the same list.
+- Shared AgentCore session header and trace continuation. The same code is in rig-a2a (`src/otel.rs`), rig-ag-ui (`src/otel.rs`), rig-mcp-server (`src/otel.rs`) and rig-agentcore (`SESSION_HEADER`). It should move into rig-otel.
+- The constant-time, case-insensitive bearer check in rig-a2a and rig-mcp-server (Wave 1: PR #106 and the rig-mcp-server PR). Today rig-a2a compares the exact string `Bearer <token>`.
 - An automated release: a release script and a tag-triggered publish. Today the maintainer runs the steps by hand.
 - Labels for rig-ag-ui, rig-web and rig-agentcore-tools, and the `breaking` label and `0.48` milestone.
 - Breaking changes for 0.48: see #98.
