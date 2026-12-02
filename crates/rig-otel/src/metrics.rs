@@ -150,6 +150,7 @@ impl LegacyMetrics {
 struct LatestMetrics {
     inference_duration: Histogram<f64>,
     embeddings_duration: Histogram<f64>,
+    retrieval_duration: Histogram<f64>,
     /// Generic duration for operations with no dedicated name. Only in
     /// `Latest` mode: in `Duplicate` mode the legacy duration already covers
     /// them, and two instruments under one name would double count.
@@ -179,6 +180,14 @@ impl LatestMetrics {
                 .f64_histogram("gen_ai.client.embeddings.duration")
                 .with_unit("s")
                 .with_description("GenAI client embeddings operation duration")
+                .with_boundaries(SPEC_DURATION_BUCKETS.to_vec())
+                .build(),
+            retrieval_duration: meter
+                .f64_histogram("gen_ai.retrieval.duration")
+                .with_unit("s")
+                .with_description(
+                    "The duration of a retrieval operation - an execution of a framework retrieval pipeline that returns documents relevant to a query",
+                )
                 .with_boundaries(SPEC_DURATION_BUCKETS.to_vec())
                 .build(),
             operation_duration: generic_duration.then(|| {
@@ -253,8 +262,8 @@ impl LatestMetrics {
 
     /// The duration histogram for an operation, or none. `invoke_agent` and
     /// `execute_tool` have dedicated metrics, recorded in `on_close`.
-    /// `retrieval` has none here: the semantic conventions give it its own
-    /// metric, `gen_ai.retrieval.duration`, which Rig does not emit yet.
+    /// `retrieval` has none here: it has its own metric,
+    /// `gen_ai.retrieval.duration`, recorded in `on_close`.
     fn duration_for(&self, operation: &str) -> Option<&Histogram<f64>> {
         match operation {
             "invoke_agent" | "execute_tool" | "retrieval" => None,
@@ -585,6 +594,17 @@ where
                     let mut run = attributes.clone();
                     run.extend(labels.iter().cloned());
                     latest.invoke_agent_duration.record(elapsed, &run);
+                }
+            }
+            "retrieval" => {
+                // The metric's attributes are the operation name and, on a
+                // failure, the error type: no agent or provider.
+                if let Some(latest) = &self.latest {
+                    let mut retrieval = vec![KeyValue::new("gen_ai.operation.name", "retrieval")];
+                    if let Some(error) = &operation.error {
+                        retrieval.push(KeyValue::new("error.type", error.clone()));
+                    }
+                    latest.retrieval_duration.record(elapsed, &retrieval);
                 }
             }
             "execute_tool" => {

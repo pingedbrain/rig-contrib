@@ -950,6 +950,91 @@ async fn duplicate_keeps_the_legacy_buckets_on_the_generic_duration() {
     );
 }
 
+/// A scripted retrieval pipeline: one that found documents, and one that failed.
+async fn run_retrieval() {
+    let found = tracing::info_span!(
+        "retrieval",
+        gen_ai.operation.name = "retrieval",
+        gen_ai.provider.name = "mock"
+    );
+    drop(found);
+    let failed = tracing::info_span!(
+        "retrieval",
+        gen_ai.operation.name = "retrieval",
+        error.type = "timeout"
+    );
+    drop(failed);
+}
+
+#[tokio::test]
+async fn latest_and_duplicate_record_the_retrieval_duration_with_spec_buckets() {
+    for semconv in [GenAiSemconv::Latest, GenAiSemconv::Duplicate] {
+        let captured = capture_as(semconv, run_retrieval).await;
+        let all = points(&captured);
+
+        // One point for the successful retrieval, carrying only the operation
+        // name, and one for the failed one, which adds error.type.
+        let ok: Vec<_> = find(
+            &all,
+            "gen_ai.retrieval.duration",
+            &[("gen_ai.operation.name", "retrieval")],
+        )
+        .into_iter()
+        .filter(|p| p.attributes.len() == 1)
+        .collect();
+        assert_eq!(
+            (ok.len(), ok[0].value, ok[0].unit.as_str()),
+            (1, 1, "s"),
+            "{semconv:?}: {all:#?}"
+        );
+        let failed = find(
+            &all,
+            "gen_ai.retrieval.duration",
+            &[("error.type", "timeout")],
+        );
+        assert_eq!(failed.len(), 1, "{semconv:?}: {all:#?}");
+        assert_eq!(failed[0].value, 1, "{semconv:?}: {all:#?}");
+
+        assert_eq!(
+            histogram_bounds(&captured, "gen_ai.retrieval.duration", "retrieval").unwrap(),
+            SPEC_BUCKETS.to_vec(),
+            "{semconv:?}"
+        );
+        // No generic duration for retrieval in the current names.
+        if semconv == GenAiSemconv::Latest {
+            assert!(
+                find(
+                    &all,
+                    GENERIC_DURATION,
+                    &[("gen_ai.operation.name", "retrieval")]
+                )
+                .is_empty(),
+                "{all:#?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_does_not_record_the_retrieval_duration() {
+    let captured = capture(run_retrieval).await;
+    let names = metric_names(&captured);
+    assert!(!names.contains("gen_ai.retrieval.duration"), "{names:?}");
+    // The legacy generic duration still counts the retrievals, as before.
+    let all = points(&captured);
+    assert_eq!(
+        find(
+            &all,
+            GENERIC_DURATION,
+            &[("gen_ai.operation.name", "retrieval")]
+        )
+        .iter()
+        .map(|p| p.value)
+        .sum::<u64>(),
+        2
+    );
+}
+
 /// Child-process checks: the environment variable reaches the builder when no
 /// explicit option is given. The parent test runs this same test binary once
 /// per case, with the variable set in the child only, so no test in this
