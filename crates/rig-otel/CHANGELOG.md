@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Log failed exports from the CloudWatch exporters (`aws_cloudwatch()`), as the OTLP exporters already do: a warning naming the signal and endpoint, at most once a minute per exporter.
+- Document the `aws` feature and `aws_cloudwatch()` in the README. Fix the README's bucket claim: `gen_ai.client.operation.duration` uses the legacy duration buckets by default and the semantic conventions' duration buckets under `GenAiSemconv::Latest`; the token histograms use the semantic conventions' token buckets in both modes.
+- Record `gen_ai.retrieval.duration` for retrieval operations in the `Latest` and `Duplicate` modes, with the spec's advised buckets (semantic-conventions-genai revision `d253b87`, 2026-12-02). `Legacy` output is unchanged.
+
 ## 0.47.11 (2026-12-01)
 
 - Add `TelemetryBuilder::metrics_semconv` and `GenAiSemconv` to opt in to the current GenAI metric names (`gen_ai.client.inference.duration` and the other renamed metrics, see the README's "Metric names and migration"), or to both names, with `OTEL_SEMCONV_STABILITY_OPT_IN`. The legacy names stay the default, and the legacy `gen_ai.client.operation.duration` and `gen_ai.client.token.usage` are deprecated.

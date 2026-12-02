@@ -337,9 +337,11 @@ async fn guard(State(expected): State<Option<Arc<str>>>, request: Request, next:
 }
 
 /// Whether `given` is `Bearer <token>` with `token` as expected. The scheme
-/// is compared without case; the token is compared exactly, in constant time.
+/// is compared without case. The scheme and token are separated by
+/// whitespace; spaces around the token are ignored. The token is compared in
+/// constant time for equal lengths; the length is not hidden.
 fn bearer_matches(given: &str, token: &str) -> bool {
-    let Some((scheme, value)) = given.trim().split_once(' ') else {
+    let Some((scheme, value)) = given.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
         return false;
     };
     scheme.eq_ignore_ascii_case("bearer") && same(value.trim(), token)

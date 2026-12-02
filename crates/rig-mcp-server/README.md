@@ -12,6 +12,8 @@ Dependencies for the first example:
 
 ```toml
 [dependencies]
+rig-agent = "0.47"
+rig-core = "0.47"
 rig-mcp-server = "0.47"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -204,13 +206,13 @@ fn docs_server() -> McpServer {
 ```
 
 - `title(..)` and `icon(..)` on the server set them in `initialize`; call `icon` once per icon.
-- `tool_presented`, `dynamic_tool_presented`, `resource_presented` and `prompt_presented`
-  take a `Presentation` (a title and icons) after the arguments their plain form takes.
-  `tool`, `resource` and `prompt` are the same with nothing set.
+- `tool_presented`, `dynamic_tool_presented`, `agent_presented`, `typed_agent_presented`,
+  `resource_presented`, `binary_resource_presented` and `prompt_presented` take a
+  `Presentation` (a title and icons) after the arguments their plain form takes.
+  `tool`, `dynamic_tool`, `agent`, `typed_agent`, `resource`, `binary_resource` and
+  `prompt` are the same with nothing set.
 - An icon `src` must be an `http://` or `https://` URL or a `data:` URI. Serving fails
   with `BuildError::InvalidIcon` otherwise.
-
-Binary resources do not take a title or icons yet.
 
 ## Transports
 

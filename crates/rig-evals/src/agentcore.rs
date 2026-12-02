@@ -34,6 +34,14 @@ const SPANS_LOG_GROUP: &str = "aws/spans";
 /// How far before a trial's start the span query looks, for clock skew.
 const QUERY_MARGIN: Duration = Duration::from_secs(300);
 
+/// The row limit of a spans query: the Logs Insights default. A session with
+/// more spans loses its newest ones, and a warning is logged. Rows sharing the
+/// cut-off timestamp are not ordered, so some of them may be kept and some not.
+const MAX_SPANS: usize = 10_000;
+
+/// How long to wait for `StopQuery` after a query ran out of budget.
+const STOP_QUERY_BOUND: Duration = Duration::from_secs(5);
+
 /// The AWS clients AgentCore targets and evaluators share, and the spans
 /// downloaded so far, so several evaluators of one run download them once.
 #[derive(Debug, Clone)]
@@ -110,12 +118,27 @@ impl AgentCore {
             return Ok(spans.clone());
         }
         let started = Instant::now();
-        let mut previous = None;
-        let spans = loop {
-            let spans = self.query(session_id, log_group, since).await?;
+        // The spans of the last query, and whether it hit the row limit.
+        let mut last: Option<(Vec<Value>, bool)> = None;
+        let (spans, truncated) = loop {
+            let budget = timeout.saturating_sub(started.elapsed());
+            let (spans, truncated) = match self.query(session_id, log_group, since, budget).await {
+                Ok(found) => found,
+                // The budget ran out, so this is the last chance: keep the
+                // spans read so far when they already hold an invocation.
+                Err(AgentCoreError::QueryTimeout { .. })
+                    if last
+                        .as_ref()
+                        .is_some_and(|(spans, _)| has_invocation(spans)) =>
+                {
+                    break last.unwrap_or_default();
+                }
+                Err(error) => return Err(error),
+            };
             let last_chance = started.elapsed().saturating_add(poll_interval) > timeout;
+            let previous = last.as_ref().map(|(spans, _)| spans.len());
             if settled(previous, &spans, turns) || (last_chance && has_invocation(&spans)) {
-                break spans;
+                break (spans, truncated);
             }
             if last_chance {
                 return Err(AgentCoreError::NoSpans {
@@ -123,9 +146,16 @@ impl AgentCore {
                     waited: timeout,
                 });
             }
-            previous = Some(spans.len());
+            last = Some((spans, truncated));
             tokio::time::sleep(poll_interval).await;
         };
+        if truncated {
+            tracing::warn!(
+                session_id,
+                limit = MAX_SPANS,
+                "the spans query hit its row limit; the newest spans may be missing"
+            );
+        }
         let spans = Arc::new(spans);
         self.state()
             .spans
@@ -133,13 +163,47 @@ impl AgentCore {
         Ok(spans)
     }
 
-    /// One Logs Insights query for the spans of `session_id`.
+    /// One Logs Insights query for the spans of `session_id`: the spans, and
+    /// whether the query hit the row limit. The start and the polling share
+    /// `budget`; a query still running when it runs out is stopped.
     async fn query(
         &self,
         session_id: &str,
         log_group: &str,
         since: SystemTime,
-    ) -> Result<Vec<Value>, AgentCoreError> {
+        budget: Duration,
+    ) -> Result<(Vec<Value>, bool), AgentCoreError> {
+        let mut query_id = None;
+        let outcome = tokio::time::timeout(
+            budget,
+            self.run_query(session_id, log_group, since, &mut query_id),
+        )
+        .await;
+        match outcome {
+            Ok(found) => found,
+            Err(_elapsed) => {
+                if let Some(query_id) = query_id {
+                    // Best effort: the query is abandoned either way, so a
+                    // failed or slow stop changes nothing.
+                    let stop = self.logs.stop_query().query_id(query_id).send();
+                    let _ = tokio::time::timeout(STOP_QUERY_BOUND, stop).await;
+                }
+                Err(AgentCoreError::QueryTimeout {
+                    session_id: session_id.to_owned(),
+                    budget,
+                })
+            }
+        }
+    }
+
+    /// Start the query and poll it. `query_id` is set once it has started.
+    async fn run_query(
+        &self,
+        session_id: &str,
+        log_group: &str,
+        since: SystemTime,
+        query_id: &mut Option<String>,
+    ) -> Result<(Vec<Value>, bool), AgentCoreError> {
         let started = self
             .logs
             .start_query()
@@ -151,7 +215,13 @@ impl AgentCore {
             .send()
             .await
             .map_err(|error| AgentCoreError::Query(error.into()))?;
-        let query_id = started.query_id().unwrap_or_default();
+        let id = started.query_id().ok_or(AgentCoreError::NoQueryId)?;
+        *query_id = Some(id.to_owned());
+        self.poll_query(id).await
+    }
+
+    /// The rows of the query `query_id`, once it completes.
+    async fn poll_query(&self, query_id: &str) -> Result<(Vec<Value>, bool), AgentCoreError> {
         loop {
             let results = self
                 .logs
@@ -161,7 +231,10 @@ impl AgentCore {
                 .await
                 .map_err(|error| AgentCoreError::Query(error.into()))?;
             match results.status() {
-                Some(QueryStatus::Complete) => return Ok(documents(results.results())),
+                Some(QueryStatus::Complete) => {
+                    let truncated = results.results().len() >= MAX_SPANS;
+                    return Ok((documents(results.results()), truncated));
+                }
                 Some(QueryStatus::Running | QueryStatus::Scheduled) | None => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -419,9 +492,23 @@ pub enum AgentCoreError {
     /// A CloudWatch Logs Insights call failed.
     #[error("CloudWatch Logs Insights failed: {}", DisplayErrorContext(.0))]
     Query(aws_sdk_cloudwatchlogs::Error),
+    /// `StartQuery` returned no query id.
+    #[error("StartQuery returned no query id")]
+    NoQueryId,
     /// A Logs Insights query ended without results.
     #[error("the CloudWatch Logs Insights query ended {0:?}")]
     QueryEnded(QueryStatus),
+    /// A Logs Insights query did not finish within the time left of the
+    /// ingestion timeout.
+    #[error(
+        "the CloudWatch Logs Insights query of session {session_id:?} did not finish in {budget:?}"
+    )]
+    QueryTimeout {
+        /// The session.
+        session_id: String,
+        /// The time the query had.
+        budget: Duration,
+    },
     /// The session's spans did not arrive in time.
     #[error("no invoke_agent span of session {session_id:?} reached CloudWatch Logs in {waited:?}")]
     NoSpans {
@@ -488,7 +575,7 @@ fn spans_query(session_id: &str) -> String {
         "fields @timestamp, @message \
          | filter ispresent(scope.name) and ispresent(attributes.session.id) \
          | filter attributes.session.id = \"{session_id}\" \
-         | sort @timestamp asc | limit 500"
+         | sort @timestamp asc | limit {MAX_SPANS}"
     )
 }
 
