@@ -48,8 +48,17 @@ Both return the same JSON: `stdout`, `stderr`, `exit_code` (when AWS reports one
 - **Session timeout:** AWS takes whole seconds from 1 to 28,800 (8 hours). A fraction
   rounds up. Any other value is rejected before the session starts, with a message
   saying the range. The default is 900 seconds.
-- **Builder:** `identifier`, `session_timeout`, `max_output_chars`, `name`, and
-  `record_content` (off by default; puts code and output on the tracing spans).
+- **Timeouts:** starting and stopping a session are each abandoned after
+  `aws_call_timeout` (30 seconds by default, at most 300). One run, from sending it to its
+  last result, is abandoned after `execution_timeout` (300 seconds by default, at most one
+  session). An abandoned run fails with a timeout error, and the session keeps running.
+  Runs on one interpreter are serialised, so `close()` waits for a run in progress:
+  at most `execution_timeout`, or `aws_call_timeout` plus `execution_timeout` when that run
+  also starts the session. A start that times out may still have started a session on AWS;
+  that session ends at its own timeout.
+- **Builder:** `identifier`, `session_timeout`, `max_output_chars`, `aws_call_timeout`,
+  `execution_timeout`, `name`, and `record_content` (off by default; puts code and output
+  on the tracing spans).
   `CodeInterpreter::new(&SdkConfig)` takes an AWS configuration you load yourself.
 
 ## Browser
@@ -130,14 +139,16 @@ has gone from the page gives a "no longer on the page" message. The snapshot is 
   guarantee. Limit what the agent can reach with `allow_hosts`, and do not give the browser
   tools to an agent that also holds sensitive tools without a human in the loop.
 - **URL policy is not a hard boundary.** It refuses non-http(s) schemes, URLs with
-  credentials, `localhost`, and IP-literal private, loopback, link-local, CGNAT and
-  multicast addresses (including the instance metadata address). It checks the URL before a
-  navigate request is sent. Redirects are not checked before they are followed: the browser
-  follows them, and the final URL is checked after the page has loaded. If that URL is outside
-  the policy, the browser goes to `about:blank` and the tool returns an error. The request
-  to the refused address has already been sent by then. The policy also does not filter the
-  page's scripts or subresource requests, and DNS names resolve inside AWS. For a hard boundary, use Chrome enterprise
-  policies (`URLAllowlist` / `URLBlocklist`) on a custom browser, as described in
+  credentials, `localhost`, and IP-literal addresses in reserved, private, loopback,
+  link-local, CGNAT, multicast, documentation and benchmarking ranges, including NAT64 and
+  6to4 forms of those addresses (and the instance metadata address). The ranges match
+  `rig-web`'s guard. It checks the URL before a navigate request is sent. Redirects are not
+  checked before they are followed: the browser follows them, and the final URL is checked
+  after the page has loaded. If that URL is outside the policy, the browser goes to
+  `about:blank` and the tool returns an error. The request to the refused address has
+  already been sent by then. The policy also does not filter the page's scripts or
+  subresource requests, and DNS names resolve inside AWS. For a hard boundary, use Chrome
+  enterprise policies (`URLAllowlist` / `URLBlocklist`) on a custom browser, as described in
   [AWS's blog on controlling where agents browse](https://aws.amazon.com/blogs/machine-learning/control-where-your-ai-agents-can-browse-with-chrome-enterprise-policies-on-amazon-bedrock-agentcore/).
 - **Isolation.** The browser runs in an AWS microVM, not on the host. Each session starts
   with no cookies or storage, and those end with the session. One `Browser` is one session,
