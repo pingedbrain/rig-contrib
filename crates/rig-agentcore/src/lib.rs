@@ -303,6 +303,9 @@ impl AgentCoreApp {
     /// is called. The invocation span (`gen_ai.task.input`, `gen_ai.task.output`
     /// and the `agentcore.invocation.*` fields) has no agent setting to follow,
     /// so it carries content only when this is set to `true`.
+    ///
+    /// This differs from `rig-ag-ui`, where the agent's setting is the only
+    /// switch. Here the app's setting wins over the agent's.
     #[must_use]
     pub fn record_content(self, record: bool) -> Self {
         self.rebuild(|inner| inner.record_content = Some(record))
@@ -312,10 +315,7 @@ impl AgentCoreApp {
     /// [`record_content_telemetry`](rig_agent::AgentBuilder::record_content_telemetry)
     /// apply when [`record_content`](Self::record_content) is not set. Without
     /// this call an unset app passes `false`, so the agent's setting is ignored.
-    ///
-    /// This is opt-in in 0.47.x. In 0.48 the agent's setting becomes the
-    /// default when the app is unset (see issue #98). `record_content(false)`
-    /// keeps the 0.47.x behaviour then. `record_content` always wins when set.
+    /// `record_content` always wins when set.
     #[must_use]
     pub fn record_content_from_agent(self) -> Self {
         self.rebuild(|inner| inner.follow_agent_content = true)
@@ -326,6 +326,11 @@ impl AgentCoreApp {
     /// conventional throttle status. Without this there is no cap, which is the
     /// default: AgentCore Runtime gives each session its own microVM. Outside
     /// AgentCore Runtime, a cap around 32 suits most single-process apps.
+    ///
+    /// A `/invocations` stream whose client disconnects is not cancelled: its
+    /// run goes on until it ends or [`max_run_duration`](Self::max_run_duration)
+    /// stops it, and it holds its slot until then. A `/ws` client that
+    /// disconnects cancels its run.
     #[must_use]
     pub fn max_concurrent_tasks(self, max: usize) -> Self {
         self.rebuild(|inner| inner.slots = Some(Arc::new(Semaphore::new(max.max(1)))))
@@ -342,7 +347,9 @@ impl AgentCoreApp {
     }
 
     /// Refuse an `/invocations` body larger than `bytes` with 413 Payload Too
-    /// Large, before it is parsed. Defaults to [`DEFAULT_MAX_REQUEST_BYTES`].
+    /// Large, before it is parsed. The same bound applies to a `/ws` message:
+    /// a larger one gets an error frame and the connection closes. Defaults to
+    /// [`DEFAULT_MAX_REQUEST_BYTES`].
     #[must_use]
     pub fn max_request_bytes(self, bytes: usize) -> Self {
         self.rebuild(|inner| inner.max_request_bytes = bytes)
@@ -885,6 +892,7 @@ async fn converse(
                         running = Some(Running {
                             session,
                             events: events(app.clone(), run, true),
+                            pending: String::new(),
                             stashed: None,
                         });
                     }
@@ -911,6 +919,9 @@ async fn converse(
 struct Running {
     session: String,
     events: mpsc::UnboundedReceiver<serde_json::Value>,
+    /// Text read but not yet sent. It lives here, not in [`next_event`], so a
+    /// call that is dropped mid-gather loses nothing.
+    pending: String,
     /// An event read while text was gathered, sent on the next call.
     stashed: Option<serde_json::Value>,
 }
@@ -940,35 +951,39 @@ const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 /// The next frame of the run in flight, or `None` when that run has ended.
 /// Waits forever when no run is in flight; the caller's condition rules that out.
+///
+/// Cancel-safe: the caller may drop this future at any await point. Text is
+/// kept in [`Running::pending`] as soon as it is read.
 async fn next_event(running: &mut Option<Running>) -> Option<serde_json::Value> {
-    let Some(running) = running else {
+    let Some(run) = running else {
         return std::future::pending().await;
     };
-    let event = match running.stashed.take() {
-        Some(event) => event,
-        None => running.events.recv().await?,
-    };
-    let Some(mut text) = text_of(&event).map(str::to_owned) else {
-        return Some(frame(&event, &running.session));
-    };
+    if run.pending.is_empty() {
+        let event = match run.stashed.take() {
+            Some(event) => event,
+            None => run.events.recv().await?,
+        };
+        match text_of(&event) {
+            Some(text) => run.pending.push_str(text),
+            None => return Some(frame(&event, &run.session)),
+        }
+    }
     let window = tokio::time::sleep(TEXT_WINDOW);
     tokio::pin!(window);
-    while text.len() < TEXT_FRAME_BYTES {
+    while run.pending.len() < TEXT_FRAME_BYTES && run.stashed.is_none() {
         tokio::select! {
             () = &mut window => break,
-            next = running.events.recv() => match next {
+            next = run.events.recv() => match next {
                 None => break,
                 Some(next) => match text_of(&next) {
-                    Some(more) => text.push_str(more),
-                    None => {
-                        running.stashed = Some(next);
-                        break;
-                    }
+                    Some(more) => run.pending.push_str(more),
+                    None => run.stashed = Some(next),
                 },
             },
         }
     }
-    Some(frame(&json!({"text": text}), &running.session))
+    let text = std::mem::take(&mut run.pending);
+    Some(frame(&json!({"text": text}), &run.session))
 }
 
 fn text_of(event: &serde_json::Value) -> Option<&str> {

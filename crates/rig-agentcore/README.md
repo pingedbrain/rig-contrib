@@ -88,7 +88,8 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
   the cap, 429 before the agent runs; no cap by default, since AgentCore Runtime gives each
   session its own microVM). `max_run_duration` stops an invocation, summarizing included,
   after a time (504, or an `{"error"}` event when streaming, and its turn is not kept; no
-  limit by default). `max_request_bytes` sets the body limit (default 2 MiB, answered with 413).
+  limit by default). `max_request_bytes` sets the body limit (default 2 MiB): 413 for `/invocations`, and a closed
+  `/ws` connection after an error frame for a larger message.
   Outside AgentCore Runtime, a cap around 32 and a ten-minute run limit suit most agents.
 
   ```rust
@@ -123,8 +124,9 @@ async fn serve(agent: Agent) -> Result<(), Box<dyn std::error::Error>> {
   The setting applies to every invocation and always overrides `AgentBuilder::record_content_telemetry`
   on the agent. Unset, the agent's setting is ignored when it is served through `AgentCoreApp`.
   Call `.record_content_from_agent()` on the app to let an unset app follow the agent's setting.
-  In 0.48 that becomes the default; `record_content(false)` then keeps today's behaviour (see
-  [#98](https://github.com/pingedbrain/rig-contrib/issues/98)). The invocation span
+  Unlike `rig-ag-ui`, where the agent's setting is the only switch, the app's setting wins here.
+  Whether an unset app follows the agent by default is open for 0.48 ([#98](https://github.com/pingedbrain/rig-contrib/issues/98)).
+  The invocation span
   (`gen_ai.task.input`, `gen_ai.task.output`, `agentcore.invocation.*`) has no agent setting to
   follow, so it carries content only with `record_content(true)`.
 
@@ -144,7 +146,9 @@ and `/ping`. It needs no setting.
 - A connection has one run in flight. A message sent during a run gets a busy error frame.
   Pings are answered during a run.
 - A message over `max_request_bytes` gets an error frame, and the connection closes.
-- A client that disconnects cancels the agent's run. A reply that has finished is still saved.
+- A `/ws` client that disconnects cancels the agent's run. A reply that has finished is still saved.
+  An `/invocations` stream that disconnects does not cancel its run; it runs until it ends or
+  `max_run_duration` stops it. Changing that is tracked in [#98](https://github.com/pingedbrain/rig-contrib/issues/98).
 - Open sockets are not capped and have no idle timeout. Bound the runs with
   `max_concurrent_tasks` and `max_run_duration`.
 

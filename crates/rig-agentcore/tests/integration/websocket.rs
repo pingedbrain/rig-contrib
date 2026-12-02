@@ -433,3 +433,51 @@ async fn a_dropped_client_releases_its_slot_for_the_next_run() {
         Some(&json!("fresh"))
     );
 }
+
+#[tokio::test]
+async fn pings_during_a_streamed_run_lose_no_deltas() {
+    const DELTAS: usize = 2_000;
+    let deltas: Vec<MockStreamEvent> = (0..DELTAS)
+        .map(|index| MockStreamEvent::text(format!("{index},")))
+        .collect();
+    let mut turn = deltas;
+    turn.push(MockStreamEvent::final_response_with_default_usage());
+    let model = MockCompletionModel::from_stream_turns([turn]);
+    let address = serve(AgentCoreApp::new(AgentBuilder::new(model).build())).await;
+    let mut socket = connect(address, None).await;
+
+    send(&mut socket, json!({"prompt": "stream"}).to_string()).await;
+    let mut text = String::new();
+    let mut ended = false;
+    let mut frames = 0_usize;
+    timeout(WAIT, async {
+        while !ended {
+            // A ping or a message during the run, as a client would send.
+            socket.send(Message::Ping(vec![1].into())).await.unwrap();
+            if let Ok(Some(Ok(Message::Text(body)))) =
+                timeout(Duration::from_millis(1), socket.next()).await
+            {
+                let frame: Value = serde_json::from_str(body.as_str()).unwrap();
+                frames += 1;
+                match frame.get("message_type").and_then(Value::as_str) {
+                    Some("agent_text") => {
+                        text.push_str(frame.get("text").and_then(Value::as_str).unwrap());
+                    }
+                    Some("agent_response") => ended = true,
+                    other => panic!("unexpected frame {other:?}: {frame}"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("the run ended");
+
+    let expected: String = (0..DELTAS).map(|index| format!("{index},")).collect();
+    assert!(frames > 1, "the run sent no text frames");
+    assert!(
+        text == expected,
+        "a streamed delta was lost or reordered: got {} bytes, want {}",
+        text.len(),
+        expected.len()
+    );
+}

@@ -2,6 +2,14 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Fixed: a `/ws` run no longer loses streamed text deltas when the client sends a ping or another message during the run.
+- Docs: an `/invocations` stream that disconnects does not cancel its run, while `/ws` does. Changing it is tracked for 0.48 (#98).
+- Docs: `record_content` on the app overrides the agent's setting, unlike `rig-ag-ui`. `record_content_from_agent()` lets the agent's setting apply when the app is unset.
+- Docs: `max_request_bytes` also bounds a `/ws` message.
+- Docs: the 0.48 plan for `record_content_from_agent()` moved from the rustdoc to this entry. The default for an unset app is open for 0.48 (#98).
+
 ## 0.47.11 (2026-12-01)
 
 - Added: `AgentCoreApp::record_content_from_agent()`. When the app's `record_content` is unset, the agent's own `record_content_telemetry` applies to its spans. Off by default, so 0.47.x behaves as before. `record_content(true)` or `record_content(false)` still overrides. It becomes the default in 0.48; `record_content(false)` keeps the current behaviour then (see #98).
