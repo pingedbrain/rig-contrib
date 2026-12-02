@@ -80,8 +80,8 @@ fn matches(host: &str, pattern: &str) -> bool {
     }
 }
 
-/// A range of addresses the policy refuses. Ported from the classification in
-/// `rig-web`'s guard, so both crates refuse the same addresses.
+/// A range of addresses the policy refuses. Matches the blocked ranges in
+/// `rig-web`'s guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockedRange {
     /// `0.0.0.0/8` and `::`.
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn blocked_ranges_table() {
-        // The same table as rig-web's guard.
+        // Matches the blocked ranges in rig-web's guard.
         let cases: &[(&str, Option<BlockedRange>)] = &[
             ("0.0.0.0", Some(BlockedRange::Unspecified)),
             ("0.1.2.3", Some(BlockedRange::Unspecified)),

@@ -317,6 +317,9 @@ impl Browser {
     /// reading the status and stopping the session, and reading the credentials.
     /// Defaults to 30 seconds, and at most 300. Zero or a longer value fails with
     /// [`BrowserError::InvalidInput`] before any AWS call.
+    ///
+    /// A start that times out may still have taken effect on AWS. The session
+    /// is then not recorded, and it ends at its own session timeout.
     #[must_use]
     pub fn aws_call_timeout(mut self, timeout: Duration) -> Self {
         self.aws_call_timeout = timeout;
@@ -691,63 +694,36 @@ impl Browser {
                 )));
             }
         };
+        // From here on, any early return or cancel stops the session in the background.
+        let pending = PendingStop {
+            client: self.session.client.clone(),
+            identifier: self.identifier.clone(),
+            session_id: started.session_id().to_owned(),
+            armed: true,
+        };
         let Some(stream) = started
             .streams()
             .and_then(|streams| streams.automation_stream())
         else {
-            self.stop_quietly(&self.identifier, started.session_id())
-                .await;
             return Err(BrowserError::Connect(text_error(
                 "the session has no automation stream",
             )));
         };
         if !matches!(stream.stream_status(), AutomationStreamStatus::Enabled) {
-            self.stop_quietly(&self.identifier, started.session_id())
-                .await;
             return Err(BrowserError::Connect(text_error(
                 "the automation stream is disabled",
             )));
         }
-        let mut active = Active {
+        let endpoint = stream.stream_endpoint().to_owned();
+        let cdp = self.connect(&endpoint).await?;
+        pending.disarm();
+        Ok(Active {
             identifier: self.identifier.clone(),
             session_id: started.session_id().to_owned(),
-            endpoint: stream.stream_endpoint().to_owned(),
-            cdp: None,
+            endpoint,
+            cdp: Some(cdp),
             refs: HashSet::new(),
-        };
-        let pending = PendingStop {
-            client: self.session.client.clone(),
-            identifier: active.identifier.clone(),
-            session_id: active.session_id.clone(),
-            armed: true,
-        };
-        let connected = self.connect(&active.endpoint).await;
-        pending.disarm();
-        match connected {
-            Ok(cdp) => {
-                active.cdp = Some(cdp);
-                Ok(active)
-            }
-            Err(error) => {
-                self.stop_quietly(&active.identifier, &active.session_id)
-                    .await;
-                Err(error)
-            }
-        }
-    }
-
-    async fn stop_quietly(&self, identifier: &str, session_id: &str) {
-        let call = self
-            .session
-            .client
-            .stop_browser_session()
-            .browser_identifier(identifier)
-            .session_id(session_id)
-            .send();
-        match tokio::time::timeout(self.aws_call_timeout, call).await {
-            Ok(Ok(_)) => {}
-            _ => tracing::debug!("best-effort stop of a browser session did not succeed"),
-        }
+        })
     }
 
     /// Opens the automation WebSocket within `connect_timeout`.
@@ -1035,7 +1011,9 @@ fn stale(error: BrowserError) -> BrowserError {
     }
 }
 
-/// The CDP messages for a node id that is no longer in the document.
+/// Whether a CDP error says a node id is gone. The text is Chromium's wording,
+/// which the `is_missing_node` test pins; if a browser words it differently, the
+/// error stays a `Protocol` error rather than `StaleRef`.
 fn is_missing_node(text: &str) -> bool {
     text.contains("with given id") || text.contains("does not belong to the document")
 }

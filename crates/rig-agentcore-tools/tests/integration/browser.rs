@@ -900,3 +900,39 @@ async fn a_start_dropped_mid_connect_stops_the_session() {
     );
     assert!(browser.session_id().await.is_none());
 }
+
+/// A session whose automation stream is disabled is stopped, and the start fails.
+#[tokio::test]
+async fn a_disabled_stream_is_stopped_and_the_start_fails() {
+    let disabled: Reply = (
+        200,
+        None,
+        json!({
+            "browserIdentifier": "aws.browser.v1",
+            "sessionId": "sess-22",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "streams": {"automationStream": {
+                "streamEndpoint": "ws://127.0.0.1:9/unused",
+                "streamStatus": "DISABLED"
+            }}
+        })
+        .to_string(),
+    );
+    let (browser, replay) = browser_with_replay(vec![disabled, stop_reply()]);
+    let error = browser.snapshot().await.expect_err("the start fails");
+    assert!(matches!(error, BrowserError::Connect(_)), "{error:?}");
+    let mut stopped = false;
+    for _ in 0..100 {
+        stopped = replay
+            .actual_requests()
+            .any(|request| request.uri().to_string().contains("/sessions/stop"));
+        if stopped {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        stopped,
+        "the session with a disabled stream was not stopped"
+    );
+}

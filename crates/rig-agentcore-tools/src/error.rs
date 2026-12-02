@@ -38,6 +38,9 @@ pub enum Error {
     /// Holds the rounded-up number of seconds that was rejected.
     #[error("the session timeout must be from 1 to 28800 seconds, got {0}")]
     Timeout(u64),
+    /// A builder setting is outside its range. The message names the setting.
+    #[error("{0}")]
+    InvalidInput(String),
     /// The code did not finish within the execution timeout. The session keeps
     /// running, so its files and variables stay until the next call or the end.
     #[error("the code did not finish within {0:?}")]
