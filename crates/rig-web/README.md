@@ -29,7 +29,9 @@ use rig_agent::AgentBuilder;
 use rig_web::WebFetch;
 
 /// An agent that can read pages. Allow a few turns so it can read the tool result.
-fn reader(model: rig_core::DynModel<rig_core::operation::Completion>) -> Result<rig_agent::Agent, rig_web::WebError> {
+fn reader(
+    model: rig_core::DynModel<rig_core::operation::Completion>,
+) -> Result<rig_agent::Agent, rig_web::WebError> {
     Ok(AgentBuilder::new(model)
         .tool(WebFetch::new()?)
         .default_max_turns(4)
@@ -110,7 +112,7 @@ How it works:
   opened.
 - The time limit cancels the request, not the HTML extraction. Extraction runs on a blocking thread and ends on
   its own. The byte cap bounds the work it does.
-- Only the transition prefixes listed above are checked. Other ones are allowed, unless the IPv4 address they carry is blocked.
+- Other IPv6 transition prefixes are not checked; the guard only looks at the prefixes listed above.
 - The guard checks addresses, not content. A public page can still link to anything, and the model can still
   be told to fetch it.
 - Response charset is ignored: bodies are decoded as UTF-8, with invalid bytes replaced.

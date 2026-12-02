@@ -55,7 +55,7 @@ pub enum WebError {
     /// The HTTP client could not be built from the configuration.
     #[error("could not build the HTTP client: {0}")]
     Client(#[source] reqwest::Error),
-    /// The HTML extraction task failed to finish.
+    /// The HTML extraction or Markdown conversion failed, or its task did not finish.
     #[error("HTML extraction failed")]
     Extract,
     /// A search provider failed.
@@ -71,13 +71,10 @@ impl WebError {
                 ToolErrorKind::InvalidArgs
             }
             Self::HostDenied(_) | Self::Blocked { .. } => ToolErrorKind::PermissionDenied,
-            Self::Dns(_) | Self::Http(_) | Self::BadRedirect | Self::Client(_) => {
-                ToolErrorKind::Network
-            }
+            Self::Dns(_) | Self::Http(_) | Self::BadRedirect => ToolErrorKind::Network,
             Self::Timeout => ToolErrorKind::Timeout,
-            Self::Search(SearchError::MissingKey(_)) => ToolErrorKind::InvalidArgs,
             Self::Search(_) => ToolErrorKind::Provider,
-            Self::TooManyRedirects(_) | Self::ContentType(_) | Self::Extract => {
+            Self::TooManyRedirects(_) | Self::ContentType(_) | Self::Extract | Self::Client(_) => {
                 ToolErrorKind::Other
             }
         }
@@ -137,4 +134,90 @@ pub enum SearchError {
         /// The provider name.
         provider: &'static str,
     },
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use rig_core::tool::ToolErrorKind;
+
+    use super::{SearchError, WebError};
+    use crate::guard::BlockedRange;
+
+    fn reqwest_error() -> reqwest::Error {
+        reqwest::Client::new()
+            .get("http://[::1")
+            .build()
+            .expect_err("a malformed URL fails to build")
+    }
+
+    #[test]
+    fn every_variant_maps_to_the_kind_the_model_sees() {
+        let cases = [
+            (WebError::InvalidUrl("x".into()), ToolErrorKind::InvalidArgs),
+            (WebError::Scheme("ftp".into()), ToolErrorKind::InvalidArgs),
+            (WebError::Credentials, ToolErrorKind::InvalidArgs),
+            (WebError::EmptyQuery, ToolErrorKind::InvalidArgs),
+            (
+                WebError::HostDenied("h".into()),
+                ToolErrorKind::PermissionDenied,
+            ),
+            (
+                WebError::Blocked {
+                    host: "h".into(),
+                    range: BlockedRange::Loopback,
+                },
+                ToolErrorKind::PermissionDenied,
+            ),
+            (WebError::Dns("h".into()), ToolErrorKind::Network),
+            (WebError::Http(reqwest_error()), ToolErrorKind::Network),
+            (WebError::BadRedirect, ToolErrorKind::Network),
+            (WebError::Client(reqwest_error()), ToolErrorKind::Other),
+            (WebError::TooManyRedirects(5), ToolErrorKind::Other),
+            (
+                WebError::ContentType("image/png".into()),
+                ToolErrorKind::Other,
+            ),
+            (WebError::Timeout, ToolErrorKind::Timeout),
+            (WebError::Extract, ToolErrorKind::Other),
+            (
+                WebError::Search(SearchError::MissingKey("TAVILY_API_KEY")),
+                ToolErrorKind::Provider,
+            ),
+            (
+                WebError::Search(SearchError::InvalidBaseUrl {
+                    provider: "SearXNG",
+                }),
+                ToolErrorKind::Provider,
+            ),
+            (
+                WebError::Search(SearchError::BaseUrlCredentials {
+                    provider: "SearXNG",
+                }),
+                ToolErrorKind::Provider,
+            ),
+            (
+                WebError::Search(SearchError::Request {
+                    provider: "Tavily",
+                    source: reqwest_error(),
+                }),
+                ToolErrorKind::Provider,
+            ),
+            (
+                WebError::Search(SearchError::Status {
+                    provider: "Tavily",
+                    status: 500,
+                }),
+                ToolErrorKind::Provider,
+            ),
+            (
+                WebError::Search(SearchError::Decode { provider: "Brave" }),
+                ToolErrorKind::Provider,
+            ),
+        ];
+        for (error, expected) in cases {
+            let shown = error.to_string();
+            assert_eq!(error.into_tool_error().kind(), expected, "{shown}");
+        }
+    }
 }

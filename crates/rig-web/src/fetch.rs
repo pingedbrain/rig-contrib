@@ -60,6 +60,7 @@ impl Default for WebFetchBuilder {
 
 impl WebFetchBuilder {
     /// Time limit for the whole fetch, redirects included. Default 20 s.
+    #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -67,12 +68,14 @@ impl WebFetchBuilder {
 
     /// Most body bytes read from the wire, after decompression. Reading stops
     /// at this cap and the result is marked truncated. Default 2 MiB.
+    #[must_use]
     pub fn max_bytes(mut self, max_bytes: usize) -> Self {
         self.max_bytes = max_bytes;
         self
     }
 
     /// Most redirects followed, each one checked again. Default 5.
+    #[must_use]
     pub fn max_redirects(mut self, max_redirects: usize) -> Self {
         self.max_redirects = max_redirects;
         self
@@ -81,6 +84,7 @@ impl WebFetchBuilder {
     /// Content types (without parameters) that may be returned.
     /// Default: `text/html`, `text/plain`, `text/markdown`, `application/json`,
     /// `application/xml`, `text/xml`.
+    #[must_use]
     pub fn content_types<I, S>(mut self, types: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -95,12 +99,14 @@ impl WebFetchBuilder {
 
     /// Most characters of the result text. A longer result is cut and ends
     /// with a truncation marker. Default 40,000.
+    #[must_use]
     pub fn max_output_chars(mut self, max_output_chars: usize) -> Self {
         self.max_output_chars = max_output_chars;
         self
     }
 
     /// Only these hosts (and their subdomains) may be fetched.
+    #[must_use]
     pub fn allow_hosts<I, S>(mut self, hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -111,6 +117,7 @@ impl WebFetchBuilder {
     }
 
     /// These hosts, and their subdomains, are always refused.
+    #[must_use]
     pub fn deny_hosts<I, S>(mut self, hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -124,6 +131,7 @@ impl WebFetchBuilder {
     /// ranges. **Dangerous.** With this on, an agent can reach internal
     /// services and cloud metadata endpoints. Use it for tests and for hosts
     /// you control, never for untrusted prompts. Default off.
+    #[must_use]
     pub fn allow_private_networks(mut self, allow: bool) -> Self {
         self.policy.allow_private = allow;
         self
@@ -132,16 +140,20 @@ impl WebFetchBuilder {
     /// Uses `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` from the environment.
     /// A proxy resolves names itself, so the DNS pinning of the SSRF guard does
     /// not apply to proxied requests. Default off.
+    #[must_use]
     pub fn use_env_proxy(mut self, use_env_proxy: bool) -> Self {
         self.use_env_proxy = use_env_proxy;
         self
     }
 
-    /// Test seam: answers DNS for `host` with `addr`, instead of the system
-    /// resolver. With `vetted` false the address is used as it is, which lets a
-    /// test make a first hop reach a local server. With `vetted` true the guard
-    /// vets the address like any other answer. Not for production use.
+    /// Test seam, not part of the supported API. It answers DNS for `host` with
+    /// `addr` instead of the system resolver. With `vetted` false it **disables
+    /// the SSRF guard for `host`**: the address is used without any check, so
+    /// the host can reach loopback or metadata addresses. With `vetted` true
+    /// the guard checks the address as usual. Only this crate's tests use it.
+    /// It may change or be removed in any release.
     #[doc(hidden)]
+    #[must_use]
     pub fn resolve_for_tests(mut self, host: &str, addr: SocketAddr, vetted: bool) -> Self {
         self.overrides
             .insert(host.to_ascii_lowercase(), (addr, vetted));
@@ -213,6 +225,7 @@ pub struct WebFetch {
 
 impl WebFetch {
     /// A builder with the defaults in the crate README.
+    #[must_use]
     pub fn builder() -> WebFetchBuilder {
         WebFetchBuilder::default()
     }
@@ -345,28 +358,34 @@ impl WebFetch {
 }
 
 /// Extracts the main article with readability, then converts it to Markdown.
-/// Falls back to converting the whole document when extraction fails.
+/// Falls back to converting the whole document when extraction fails. A
+/// conversion failure is an error, never an empty page.
 async fn html_to_markdown(html: String, url: String) -> Result<(Option<String>, String), WebError> {
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<(Option<String>, String), WebError> {
         let fallback_title = html_title(&html);
         let extracted = dom_smoothie::Readability::new(html.as_str(), Some(url.as_str()), None)
             .and_then(|mut r| r.parse());
         match extracted {
             Ok(article) => {
-                let markdown = htmd::convert(article.content.as_ref()).unwrap_or_default();
+                let markdown = markdown_or_extract(htmd::convert(article.content.as_ref()))?;
                 let title = Some(article.title)
                     .filter(|t| !t.is_empty())
                     .or(fallback_title);
-                (title, markdown)
+                Ok((title, markdown))
             }
             Err(_) => {
-                let markdown = htmd::convert(html.as_str()).unwrap_or_default();
-                (fallback_title, markdown)
+                let markdown = markdown_or_extract(htmd::convert(html.as_str()))?;
+                Ok((fallback_title, markdown))
             }
         }
     })
     .await
-    .map_err(|_| WebError::Extract)
+    .map_err(|_| WebError::Extract)?
+}
+
+/// Turns a failed Markdown conversion into [`WebError::Extract`].
+fn markdown_or_extract(converted: std::io::Result<String>) -> Result<String, WebError> {
+    converted.map_err(|_| WebError::Extract)
 }
 
 /// The text of the first `<title>` element, if there is one.
@@ -477,7 +496,8 @@ impl Tool for WebFetch {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use super::html_title;
+    use super::{html_title, markdown_or_extract};
+    use crate::error::WebError;
 
     #[test]
     fn title_is_read_case_insensitively() {
@@ -487,5 +507,20 @@ mod tests {
         );
         assert_eq!(html_title("<p>no title</p>"), None);
         assert_eq!(html_title("<title></title>"), None);
+    }
+
+    #[test]
+    fn conversion_failure_is_an_extract_error_not_empty_content() {
+        let failed = std::io::Error::other("conversion failed");
+        assert!(matches!(
+            markdown_or_extract(Err(failed)),
+            Err(WebError::Extract)
+        ));
+        assert_eq!(
+            markdown_or_extract(Ok("# Title".to_owned()))
+                .ok()
+                .as_deref(),
+            Some("# Title")
+        );
     }
 }
