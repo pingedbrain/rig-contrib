@@ -142,9 +142,10 @@ async fn guard(State(expected): State<Option<Arc<str>>>, request: Request, next:
 }
 
 /// Whether `given` is `Bearer <token>`. The scheme is case-insensitive, and
-/// whitespace around the scheme and token is ignored.
+/// any ASCII whitespace may separate it from the token. The token is compared
+/// in constant time for equal lengths; the length is not hidden.
 fn bearer_matches(given: &str, token: &str) -> bool {
-    let Some((scheme, value)) = given.trim().split_once(' ') else {
+    let Some((scheme, value)) = given.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
         return false;
     };
     scheme.eq_ignore_ascii_case("bearer") && same(value.trim(), token)
@@ -168,6 +169,7 @@ mod tests {
         assert!(bearer_matches("Bearer s3cret", "s3cret"));
         assert!(bearer_matches("bearer s3cret", "s3cret"));
         assert!(bearer_matches("BEARER  s3cret ", "s3cret"));
+        assert!(bearer_matches("Bearer\ts3cret", "s3cret"));
         assert!(!bearer_matches("Bearer s3cret!", "s3cret"));
         assert!(!bearer_matches("Basic s3cret", "s3cret"));
         assert!(!bearer_matches("s3cret", "s3cret"));

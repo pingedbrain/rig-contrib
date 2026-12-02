@@ -506,7 +506,10 @@ fn hanging_agent(runs: usize, hang: Hang) -> Agent {
         .build()
 }
 
-#[tokio::test]
+// The current-thread flavour is required: the test relies on the cancelled
+// call's slot being released before the test task resumes, which holds only
+// when both tasks share one thread.
+#[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_call_stops_its_run_and_frees_its_slot() -> anyhow::Result<()> {
     let (hang, mut entered) = Hang::new();
     let mut released = hang.released();
@@ -572,7 +575,8 @@ async fn a_hung_plain_tool_is_stopped_by_the_deadline_and_frees_its_slot() -> an
     Ok(())
 }
 
-#[tokio::test]
+// Current-thread for the same ordering reason as the agent cancellation test.
+#[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_plain_tool_call_frees_its_slot() -> anyhow::Result<()> {
     let (hang, mut entered) = Hang::new();
     let mut released = hang.released();
@@ -598,6 +602,22 @@ async fn a_cancelled_plain_tool_call_frees_its_slot() -> anyhow::Result<()> {
         }
         entries = entered_times(&mut entered, 2) => entries?,
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_huge_run_duration_means_no_deadline_for_plain_tools() -> anyhow::Result<()> {
+    let (client, _) = connect(
+        McpServer::new("test")
+            .tool(Add)
+            .max_run_duration(std::time::Duration::MAX),
+    )
+    .await?;
+    let result = client
+        .call_tool(call("add", json!({"a": 1, "b": 2})))
+        .await?;
+    ensure!(result.is_error != Some(true), "{result:?}");
+    ensure!(format!("{result:?}").contains('3'), "{result:?}");
     Ok(())
 }
 

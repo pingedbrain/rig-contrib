@@ -382,7 +382,9 @@ impl McpServer {
     }
 
     /// Stop an agent run or tool call that takes longer than `max`. A duration
-    /// too large to add to the clock means no deadline.
+    /// too large to add to the clock means no deadline. A call is dropped at
+    /// its next await point, so side effects may be half done, and any task it
+    /// spawned keeps running.
     #[must_use]
     pub fn max_run_duration(mut self, max: Duration) -> Self {
         self.max_run = max;
@@ -1272,6 +1274,7 @@ impl ServerHandler for Handler {
                 };
                 let deadline = self.0.server.run_deadline();
                 let outcome = tokio::select! {
+                    // rmcp drops the response to a cancelled request, so this text is not sent.
                     _ = context.ct.cancelled() => return Ok(CallToolResponse::Complete(error("Cancelled."))),
                     outcome = within(deadline, run) => outcome,
                 };
