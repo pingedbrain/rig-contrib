@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- AgentCore evaluator: a Logs Insights query still running at the ingestion timeout is stopped and fails with `QueryTimeout`, instead of polling forever.
+- AgentCore evaluator: the spans query reads up to 10,000 rows, and warns when a session hits that limit.
+- Experiment: every sink runs even when one fails; the first failure is returned.
+- Example: the scripted judge gives one verdict per case in the dataset.
+
 ## 0.47.11 (2026-12-01)
 
 - No changes; released with the other crates.

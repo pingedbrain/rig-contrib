@@ -28,10 +28,12 @@ impl Evaluator for ContainsExpected {
 }
 
 #[tokio::test]
-#[ignore = "needs AWS: set RIG_EVALS_AGENTCORE_RUNTIME_ARN"]
+#[ignore = "live AgentCore: set RIG_EVALS_AGENTCORE_RUNTIME_ARN"]
 async fn agentcore_evaluators_score_a_live_runtime() {
-    let arn = std::env::var("RIG_EVALS_AGENTCORE_RUNTIME_ARN")
-        .expect("set RIG_EVALS_AGENTCORE_RUNTIME_ARN to run this ignored test");
+    let Ok(arn) = std::env::var("RIG_EVALS_AGENTCORE_RUNTIME_ARN") else {
+        println!("skipped: set RIG_EVALS_AGENTCORE_RUNTIME_ARN to run the live AgentCore test");
+        return;
+    };
     let agentcore = AgentCore::from_env().await;
     let plain = " Respondé solo con el número, sin separadores de miles.";
     let dataset = Dataset::new([

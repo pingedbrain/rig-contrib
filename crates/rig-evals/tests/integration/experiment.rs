@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_evals::{
-    Case, Dataset, EvalError, Evaluator, Experiment, ExperimentError, JsonFile, Score, TargetError,
-    Trial, evaluators, target_fn,
+    Case, Dataset, EvalError, Evaluator, Experiment, ExperimentError, JsonFile, JunitFile, Score,
+    TargetError, Trial, evaluators, target_fn,
 };
 
 fn cases(n: usize) -> Dataset {
@@ -244,6 +244,28 @@ async fn a_failed_sink_still_returns_the_report() {
         panic!("a sink error: {error}");
     };
     assert_eq!(report.trials.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failing_sink_does_not_stop_the_sinks_after_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "a file, not a directory").expect("write");
+    let junit = dir.path().join("junit.xml");
+    let error = Experiment::new("sinks")
+        .dataset(cases(1))
+        .target(target_fn(|case: Case| async move {
+            Ok::<_, TargetError>(case.input)
+        }))
+        .evaluator(evaluators::no_error())
+        .sink(JsonFile::new(blocker.join("report.json")))
+        .sink(JunitFile::new(&junit))
+        .run()
+        .await
+        .expect_err("the first sink's directory is a file");
+
+    assert!(matches!(error, ExperimentError::Sink { .. }), "{error}");
+    assert!(junit.exists(), "the JUnit sink ran after the failure");
 }
 
 #[tokio::test]

@@ -117,20 +117,14 @@ impl Experiment {
         self
     }
 
-    /// Give each target run and each evaluator call at most `limit`. One
-    /// that takes longer fails and the other trials carry on: a target that
-    /// times out makes a trial with the error `timed out after <n>s`, which
-    /// the built-in evaluators fail; an evaluator that times out gives a
-    /// failed score labelled `error`. An agent target keeps the turns it
-    /// completed, as a failed turn does.
-    ///
-    /// The limit is per trial, not per run, and per call: a trial with `n`
-    /// evaluators can take up to `n + 1` times `limit`. The turns of one
-    /// multi-turn case share the one limit (a five-turn case gets one limit
-    /// in all, not five). A timed-out judge's token usage is dropped, so the
-    /// report's judge tokens undercount. A limit too large for the clock
-    /// (such as `Duration::MAX`) is no limit. Needs a running tokio runtime,
-    /// since the limit is a `tokio::time` timer. Off unless set.
+    /// Give each target run and each evaluator call at most `limit`. A call
+    /// that takes longer fails and the other trials carry on: a target makes
+    /// a trial with the error `timed out after <n>s`, and an evaluator gives
+    /// a failed score labelled `error`. The limit applies per call, so a trial
+    /// with `n` evaluators can take up to `n + 1` times `limit`. The turns of
+    /// one multi-turn case share one limit. A timed-out judge's token usage is
+    /// dropped. A limit too large for the clock is no limit. Needs a running
+    /// tokio runtime. Off unless set.
     #[must_use]
     pub fn trial_timeout(mut self, limit: Duration) -> Self {
         self.trial_timeout = Some(limit);
@@ -141,7 +135,9 @@ impl Experiment {
     ///
     /// A target that fails makes a trial with an
     /// [`error`](crate::Trial::error); an evaluator that fails makes a failed
-    /// score labelled `error`. Neither stops the experiment.
+    /// score labelled `error`. Neither stops the experiment. Every sink runs
+    /// even when an earlier one fails; the first failure is then returned as
+    /// [`ExperimentError::Sink`].
     pub async fn run(&self) -> Result<Report, ExperimentError> {
         let target = self.check()?;
         let span = tracing::info_span!("eval.experiment", eval.experiment = %self.name);
@@ -170,15 +166,22 @@ impl Experiment {
             &evaluators,
             &self.thresholds,
         );
+        // Every sink runs, so one failing sink does not cost the others their
+        // output. The first error is returned; later ones are logged.
+        let mut first = None;
         for sink in &self.sinks {
-            if let Err(source) = sink.record(&report).await {
-                return Err(ExperimentError::Sink {
-                    source,
-                    report: Box::new(report),
-                });
+            if let Err(error) = sink.record(&report).await {
+                tracing::error!(error = %error, "a sink failed");
+                first.get_or_insert(error);
             }
         }
-        Ok(report)
+        match first {
+            Some(source) => Err(ExperimentError::Sink {
+                source,
+                report: Box::new(report),
+            }),
+            None => Ok(report),
+        }
     }
 
     /// The target, once the experiment is known to make sense.
