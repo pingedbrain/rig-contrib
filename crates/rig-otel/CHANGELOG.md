@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.14 (2026-12-03)
 
 - Internal: split the GenAI metrics close handler and the exporter setup into named steps; no API or behaviour change.
 

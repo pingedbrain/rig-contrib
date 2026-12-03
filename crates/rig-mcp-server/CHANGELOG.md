@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.47.14 (2026-12-03)
+
+- No changes; released with the other crates.
+
 ## 0.47.13 (2026-12-03)
 
 - Internal: the AgentCore session header name comes from rig-otel. Nothing user-visible changes.

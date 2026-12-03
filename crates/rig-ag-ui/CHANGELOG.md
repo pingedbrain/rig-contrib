@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-ag-ui 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.14 (2026-12-03)
 
 - Internal: run split into steps; no API or behaviour change.
 

@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.14 (2026-12-03)
 
 - Internal: split lib.rs into modules; no API or behaviour change.
 

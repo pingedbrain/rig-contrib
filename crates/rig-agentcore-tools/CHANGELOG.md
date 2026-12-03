@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.14 (2026-12-03)
 
 - Internal: share the session slot lifecycle between the code interpreter and the browser; no API or behaviour change.
 
