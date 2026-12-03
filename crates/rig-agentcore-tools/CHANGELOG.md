@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.47.13 (2026-12-03)
+
+- No changes; released with the other crates.
+
 ## 0.47.12 (2026-12-02)
 
 - Fix: a `Browser::start` dropped while it connects now stops the session AWS started, so the session no longer bills until its timeout.
