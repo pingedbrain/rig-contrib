@@ -18,6 +18,9 @@ use crate::checkpoint::{CheckpointError, Checkpoints, Saving};
 use crate::events::{Emit, events};
 use crate::human::{Clock, Question};
 use crate::node::{Node, NodeError, NodeIo, NodeOutput};
+use crate::run_common::{
+    instrumented, load_saved, millis, nested_saving, save_or_warn, saving_for,
+};
 use crate::swarm::DEFAULT_MAX_TURNS;
 
 /// An edge's condition.
@@ -525,10 +528,6 @@ struct Saved {
     elapsed_ms: u64,
 }
 
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// Something that went wrong in a graph run.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -640,13 +639,12 @@ impl Graph {
         task: impl Into<String>,
         state: RunState,
     ) -> Result<GraphRun, GraphError> {
-        let span = run_span(None);
-        let outcome = self
-            .run_task(task.into(), None, false, None, state)
-            .instrument(span.clone())
-            .await;
-        record_outcome(&span, &outcome);
-        outcome
+        instrumented(
+            run_span(None),
+            self.run_task(task.into(), None, false, None, state),
+            record_outcome,
+        )
+        .await
     }
 
     /// Run the graph as run `run_id`: resume it from its last checkpoint if
@@ -679,13 +677,18 @@ impl Graph {
         task: impl Into<String>,
         state: RunState,
     ) -> Result<GraphRun, GraphError> {
-        let span = run_span(Some(run_id));
-        let outcome = self
-            .run_task(task.into(), self.saving(Some(run_id)), false, None, state)
-            .instrument(span.clone())
-            .await;
-        record_outcome(&span, &outcome);
-        outcome
+        instrumented(
+            run_span(Some(run_id)),
+            self.run_task(
+                task.into(),
+                saving_for(self.inner.checkpoints.as_ref(), Some(run_id)),
+                false,
+                None,
+                state,
+            ),
+            record_outcome,
+        )
+        .await
     }
 
     /// [`stream`](Self::stream) as run `run_id`, resuming it as
@@ -741,27 +744,21 @@ impl Graph {
                 let emit = move |event| {
                     let _ = sender.send(event);
                 };
-                let outcome = self
-                    .run_task(task, self.saving(run_id), false, Some(&emit), state)
-                    .instrument(span.clone())
-                    .await;
-                record_outcome(&span, &outcome);
-                outcome
+                let saving = saving_for(self.inner.checkpoints.as_ref(), run_id);
+                instrumented(
+                    span,
+                    self.run_task(task, saving, false, Some(&emit), state),
+                    record_outcome,
+                )
+                .await
             },
             |outcome| GraphEvent::Finished(Box::new(outcome)),
         )
     }
 
-    /// Where run `run_id` keeps its progress, if the graph has a store.
-    fn saving(&self, run_id: Option<&str>) -> Option<Saving> {
-        run_id
-            .zip(self.inner.checkpoints.clone())
-            .map(|(id, checkpoints)| Saving::new(checkpoints, id))
-    }
-
-    /// Run `task`, saving to `saving`. A `nested` run (a graph node) that
-    /// finished before answers as it did, rather than starting over: its
-    /// graph lost track of it.
+    /// Run `task`, resuming from `saving` when it has a checkpoint. A
+    /// `nested` run (a graph node) that finished before answers as it did,
+    /// rather than starting over: its graph lost track of it.
     async fn run_task(
         &self,
         task: String,
@@ -770,117 +767,358 @@ impl Graph {
         emit: Option<Emit<'_, GraphEvent>>,
         run_state: RunState,
     ) -> Result<GraphRun, GraphError> {
-        let inner = &*self.inner;
         let started = Instant::now();
-        let checkpoints = saving
-            .as_ref()
-            .map(|saving| (saving.run_id.as_str(), &saving.checkpoints));
-        let fail = |error: CheckpointError, state: GraphState, before: Duration| GraphError {
-            failures: vec![GraphFailure::Checkpoint { error }],
-            run: GraphRun {
-                state,
-                last: Vec::new(),
-                usage: Usage::default(),
-                elapsed: before + started.elapsed(),
-            },
-        };
-        let index_of = |id: &str| inner.nodes.iter().position(|node| node.id == id);
-        let saved = match checkpoints {
-            Some((id, checkpoints)) => match checkpoints.load::<Saved>(id).await {
-                Ok(Some(saved)) if saved.finished && nested => {
-                    return Ok(GraphRun {
-                        state: saved.state,
-                        last: saved.last,
-                        usage: saved.usage,
-                        elapsed: Duration::from_millis(saved.elapsed_ms),
-                    });
-                }
-                Ok(saved) => saved.filter(|saved| !saved.finished),
-                Err(error) => return Err(fail(error, GraphState::default(), Duration::ZERO)),
-            },
-            None => None,
-        };
-        let mut state;
-        let mut usage;
-        let mut last;
-        let mut executions;
-        let mut ready = Vec::new();
-        // Nodes of the batch the run stopped in that had finished.
-        let mut carried = Vec::new();
-        let clock;
-        let before;
-        match saved {
-            None => {
-                state = GraphState {
-                    task,
-                    ..GraphState::default()
-                };
-                state.run = run_state.clone();
-                usage = Usage::default();
-                last = Vec::new();
-                executions = 0;
-                ready = inner.entries.clone();
-                clock = Clock::resumed(Duration::ZERO);
-                before = Duration::ZERO;
+        let mut run =
+            match Run::load(&self.inner, task, saving, nested, emit, run_state, started).await? {
+                Start::Answered(run) => return Ok(run),
+                Start::Run(run) => run,
+            };
+        run.execute().await;
+        run.save_end().await;
+        run.into_outcome()
+    }
+}
+
+/// Where a graph run starts: answered by its checkpoint, or to run its nodes.
+enum Start<'a> {
+    Answered(GraphRun),
+    Run(Run<'a>),
+}
+
+/// One graph run in progress: what it has done, the batch to run next, and
+/// where its progress is saved.
+struct Run<'a> {
+    inner: &'a Inner,
+    saving: Option<Saving>,
+    emit: Option<Emit<'a, GraphEvent>>,
+    run_state: RunState,
+    started: Instant,
+    /// The time the run counted before the process last stopped.
+    before: Duration,
+    clock: Clock,
+    state: GraphState,
+    usage: Usage,
+    /// The nodes of the last batch that finished.
+    last: Vec<String>,
+    /// Node runs started so far, the nodes of the current batch included.
+    executions: usize,
+    /// The batch to run next, as node indices.
+    ready: Vec<usize>,
+    /// Nodes of the batch the run stopped in that had finished. They join the
+    /// next batch's finished nodes, which the edges from them lead on from.
+    carried: Vec<usize>,
+    /// Nodes that finished in the batch being run.
+    finished: Vec<usize>,
+    failures: Vec<GraphFailure>,
+}
+
+/// What the nodes of one batch share while they run.
+struct Batch<'a> {
+    inner: &'a Inner,
+    clock: Clock,
+    emit: Option<Emit<'a, GraphEvent>>,
+    run_state: RunState,
+    budget: Duration,
+}
+
+/// A node of a batch, ready to run: its input, its save location and its span.
+struct Job<'a> {
+    index: usize,
+    node: &'a GraphNode,
+    input: String,
+    saving: Option<Saving>,
+    span: tracing::Span,
+}
+
+/// A node of a batch that ended. `outcome` is `None` when it ran out of time.
+struct Ran<'a> {
+    index: usize,
+    node: &'a GraphNode,
+    outcome: Option<Result<NodeOutput, NodeError>>,
+}
+
+impl<'a> Run<'a> {
+    /// Resume the run from its checkpoint, or start it on `task`. A
+    /// checkpoint that cannot be read, or names a node the graph does not
+    /// have, fails the run before any node runs.
+    async fn load(
+        inner: &'a Inner,
+        task: String,
+        saving: Option<Saving>,
+        nested: bool,
+        emit: Option<Emit<'a, GraphEvent>>,
+        run_state: RunState,
+        started: Instant,
+    ) -> Result<Start<'a>, GraphError> {
+        let saved = match load_saved::<Saved>(saving.as_ref()).await {
+            Ok(Some(saved)) if saved.finished && nested => {
+                return Ok(Start::Answered(GraphRun {
+                    state: saved.state,
+                    last: saved.last,
+                    usage: saved.usage,
+                    elapsed: Duration::from_millis(saved.elapsed_ms),
+                }));
             }
-            Some(saved) => {
-                before = Duration::from_millis(saved.elapsed_ms);
-                // The nodes it had not run yet, and those that failed, run.
-                for (ids, into) in [
-                    (
-                        saved.ready.iter().chain(&saved.failed).collect::<Vec<_>>(),
-                        &mut ready,
-                    ),
-                    (saved.batch_done.iter().collect(), &mut carried),
-                ] {
-                    for id in ids {
-                        let Some(index) = index_of(id) else {
-                            let error = CheckpointError::UnknownNode(id.clone());
-                            return Err(fail(error, saved.state, before));
-                        };
-                        if !into.contains(&index) {
-                            into.push(index);
-                        }
-                    }
-                }
-                tracing::info!(done = saved.state.order.len(), "graph run resumed");
-                if let Some(emit) = emit {
-                    emit(GraphEvent::Resumed {
-                        done: saved.state.order.clone(),
-                    });
-                }
-                clock = Clock::resumed(Duration::from_millis(saved.active_ms));
-                state = saved.state;
-                state.run = run_state.clone();
-                usage = saved.usage;
-                last = saved.last;
-                executions = saved.executions;
+            Ok(saved) => saved.filter(|saved| !saved.finished),
+            Err(error) => {
+                return Err(checkpoint_failure(
+                    error,
+                    GraphState::default(),
+                    Duration::ZERO,
+                    started,
+                ));
+            }
+        };
+        let Some(saved) = saved else {
+            let state = GraphState {
+                task,
+                run: run_state.clone(),
+                ..GraphState::default()
+            };
+            return Ok(Start::Run(Run {
+                inner,
+                saving,
+                emit,
+                run_state,
+                started,
+                before: Duration::ZERO,
+                clock: Clock::resumed(Duration::ZERO),
+                state,
+                usage: Usage::default(),
+                last: Vec::new(),
+                executions: 0,
+                ready: inner.entries.clone(),
+                carried: Vec::new(),
+                finished: Vec::new(),
+                failures: Vec::new(),
+            }));
+        };
+        let before = Duration::from_millis(saved.elapsed_ms);
+        let (ready, carried) = match resume_nodes(inner, &saved) {
+            Ok(nodes) => nodes,
+            Err(error) => return Err(checkpoint_failure(error, saved.state, before, started)),
+        };
+        tracing::info!(done = saved.state.order.len(), "graph run resumed");
+        if let Some(emit) = emit {
+            emit(GraphEvent::Resumed {
+                done: saved.state.order.clone(),
+            });
+        }
+        let mut state = saved.state;
+        state.run = run_state.clone();
+        Ok(Start::Run(Run {
+            inner,
+            saving,
+            emit,
+            run_state,
+            started,
+            before,
+            clock: Clock::resumed(Duration::from_millis(saved.active_ms)),
+            state,
+            usage: saved.usage,
+            last: saved.last,
+            executions: saved.executions,
+            ready,
+            carried,
+            finished: Vec::new(),
+            failures: Vec::new(),
+        }))
+    }
+
+    /// Run batches until none is left, or a batch stops the run.
+    async fn execute(&mut self) {
+        while !self.ready.is_empty() || !self.carried.is_empty() {
+            self.finished = std::mem::take(&mut self.carried);
+            if !self.ready.is_empty() && !self.run_batch().await {
+                break;
+            }
+            if !self.finished.is_empty() {
+                self.last = self.names(&self.finished);
+            }
+            self.ready = self.next_batch();
+        }
+    }
+
+    /// Run the ready batch. Returns false when the run must stop: a
+    /// checkpoint cannot be written, the batch would pass the node limit, or
+    /// the run is out of time.
+    async fn run_batch(&mut self) -> bool {
+        if let Err(error) = self.save_before_batch().await {
+            self.failures.push(GraphFailure::Checkpoint { error });
+            return false;
+        }
+        if let Some(limit) = self.inner.max_node_executions
+            && self.executions + self.ready.len() > limit
+        {
+            self.failures
+                .push(GraphFailure::MaxNodeExecutions { limit });
+            return false;
+        }
+        let remaining = self
+            .inner
+            .execution_timeout
+            .saturating_sub(self.clock.active());
+        if remaining.is_zero() {
+            self.failures.push(GraphFailure::Timeout);
+            return false;
+        }
+        self.executions += self.ready.len();
+        let batch = Batch {
+            inner: self.inner,
+            clock: self.clock.clone(),
+            emit: self.emit,
+            run_state: self.run_state.clone(),
+            budget: self.inner.node_timeout.min(remaining),
+        };
+        let mut running: FuturesUnordered<_> = self
+            .jobs()
+            .into_iter()
+            .map(|job| run_node(&batch, job))
+            .collect();
+        let mut remaining_ids = self.ready.clone();
+        while let Some(ran) = running.next().await {
+            remaining_ids.retain(|&other| other != ran.index);
+            self.settle(ran);
+            // Saved as each node ends, so a stop mid-batch runs only the nodes
+            // still running. The batch's end is saved by the next batch's
+            // start, or the run's end.
+            if !remaining_ids.is_empty() {
+                let counted = self.executions - remaining_ids.len();
+                self.save_progress(counted, &remaining_ids).await;
             }
         }
-        let clock = &clock;
-        let mut failures = Vec::new();
-        let names = |indices: &[usize]| -> Vec<String> {
-            indices
-                .iter()
-                .filter_map(|&index| inner.nodes.get(index))
-                .map(|node| node.id.clone())
-                .collect()
+        true
+    }
+
+    /// The nodes of the ready batch, with their inputs and saves as they are
+    /// when the batch starts.
+    fn jobs(&self) -> Vec<Job<'a>> {
+        let inner = self.inner;
+        self.ready
+            .iter()
+            .filter_map(|&index| Some((index, inner.nodes.get(index)?)))
+            .map(|(index, node)| {
+                let input = node_input(inner, index, &self.state);
+                // The node's n-th successful run: a failed run that runs again
+                // keeps the same part, journal included.
+                let part = self.state.finished.get(&node.id).copied().unwrap_or(0) + 1;
+                let saving = self
+                    .saving
+                    .as_ref()
+                    .map(|saving| saving.part("node", &node.id, part));
+                let span = tracing::info_span!(
+                    "graph.node",
+                    graph.node = %node.id,
+                    otel.status_code = tracing::field::Empty,
+                    error.type = tracing::field::Empty,
+                );
+                Job {
+                    index,
+                    node,
+                    input,
+                    saving,
+                    span,
+                }
+            })
+            .collect()
+    }
+
+    /// Record how a node of the batch ended.
+    fn settle(&mut self, ran: Ran<'_>) {
+        let id = ran.node.id.clone();
+        *self.state.runs.entry(id.clone()).or_default() += 1;
+        self.state.order.push(id.clone());
+        match ran.outcome {
+            Some(Ok(output)) => {
+                let NodeOutput {
+                    text, usage: spent, ..
+                } = output;
+                self.usage += spent;
+                *self.state.finished.entry(id.clone()).or_default() += 1;
+                self.state.outputs.insert(id, text);
+                self.finished.push(ran.index);
+            }
+            Some(Err(source)) => {
+                tracing::warn!(graph.node = %id, kind = "node_failed", "graph node failed");
+                self.failures.push(GraphFailure::Node { node: id, source });
+            }
+            None => self.failures.push(GraphFailure::NodeTimeout { node: id }),
+        }
+    }
+
+    /// The batch after the finished nodes: the targets of the edges from them
+    /// whose conditions hold.
+    fn next_batch(&self) -> Vec<usize> {
+        let mut ready = Vec::new();
+        for edge in &self.inner.edges {
+            if self.finished.contains(&edge.from)
+                && !ready.contains(&edge.to)
+                && edge.holds(&self.state)
+            {
+                ready.push(edge.to);
+            }
+        }
+        ready
+    }
+
+    /// Save the progress before a batch starts. A failure ends the run.
+    async fn save_before_batch(&self) -> Result<(), CheckpointError> {
+        let Some(saving) = &self.saving else {
+            return Ok(());
         };
-        let snapshot = |state: &GraphState,
-                        usage: &Usage,
-                        last: &[String],
-                        executions: usize,
-                        ready: &[usize],
-                        batch_done: &[usize],
-                        failures: &[GraphFailure]| Saved {
-            finished: ready.is_empty() && batch_done.is_empty() && failures.is_empty(),
-            state: state.clone(),
-            usage: *usage,
-            last: last.to_vec(),
+        let saved = self.snapshot(self.executions, &self.ready, &self.finished);
+        saving.checkpoints.save(&saving.run_id, &saved).await
+    }
+
+    /// Save the progress while a batch runs. A failure is logged and the run
+    /// goes on.
+    async fn save_progress(&self, counted: usize, ready: &[usize]) {
+        if let Some(saving) = &self.saving {
+            let saved = self.snapshot(counted, ready, &self.finished);
+            save_or_warn(
+                &saving.checkpoints,
+                &saving.run_id,
+                &saved,
+                "could not save a finished graph node",
+            )
+            .await;
+        }
+    }
+
+    /// Save the end of the run: finished, or the failed nodes to run again
+    /// next time. Skipped when a checkpoint already failed the run.
+    async fn save_end(&self) {
+        let checkpoint_failed = self
+            .failures
+            .iter()
+            .any(|failure| matches!(failure, GraphFailure::Checkpoint { .. }));
+        if let Some(saving) = &self.saving
+            && !checkpoint_failed
+        {
+            let saved = self.snapshot(self.executions, &[], &[]);
+            save_or_warn(
+                &saving.checkpoints,
+                &saving.run_id,
+                &saved,
+                "could not save the graph run's end",
+            )
+            .await;
+        }
+    }
+
+    /// The run as it stands, for its checkpoint. `ready` is what runs next,
+    /// `done` what finished in the batch.
+    fn snapshot(&self, executions: usize, ready: &[usize], done: &[usize]) -> Saved {
+        Saved {
+            finished: ready.is_empty() && done.is_empty() && self.failures.is_empty(),
+            state: self.state.clone(),
+            usage: self.usage,
+            last: self.last.clone(),
             executions,
-            ready: names(ready),
-            batch_done: names(batch_done),
-            failed: failures
+            ready: self.names(ready),
+            batch_done: self.names(done),
+            failed: self
+                .failures
                 .iter()
                 .filter_map(|failure| match failure {
                     GraphFailure::Node { node, .. } | GraphFailure::NodeTimeout { node } => {
@@ -889,208 +1127,178 @@ impl Graph {
                     _ => None,
                 })
                 .collect(),
-            active_ms: millis(clock.active()),
-            elapsed_ms: millis(before + started.elapsed()),
-        };
-        'run: while !ready.is_empty() || !carried.is_empty() {
-            let mut finished = std::mem::take(&mut carried);
-            if !ready.is_empty() {
-                if let Some((id, checkpoints)) = checkpoints {
-                    let saved = snapshot(
-                        &state, &usage, &last, executions, &ready, &finished, &failures,
-                    );
-                    if let Err(error) = checkpoints.save(id, &saved).await {
-                        failures.push(GraphFailure::Checkpoint { error });
-                        break 'run;
-                    }
-                }
-                if let Some(limit) = inner.max_node_executions
-                    && executions + ready.len() > limit
-                {
-                    failures.push(GraphFailure::MaxNodeExecutions { limit });
-                    break 'run;
-                }
-                let remaining = inner.execution_timeout.saturating_sub(clock.active());
-                if remaining.is_zero() {
-                    failures.push(GraphFailure::Timeout);
-                    break 'run;
-                }
-                let budget = inner.node_timeout.min(remaining);
-                executions += ready.len();
-                let mut batch: FuturesUnordered<_> = ready
-                    .iter()
-                    .filter_map(|&index| Some((index, inner.nodes.get(index)?)))
-                    .map(|(index, node)| {
-                        let input = self.input(index, &state);
-                        // The node's n-th successful run: a failed run that
-                        // runs again keeps the same part, journal included.
-                        let part = state.finished.get(&node.id).copied().unwrap_or(0) + 1;
-                        let saving = saving
-                            .as_ref()
-                            .map(|saving| saving.part("node", &node.id, part));
-                        let span = tracing::info_span!(
-                            "graph.node",
-                            graph.node = %node.id,
-                            otel.status_code = tracing::field::Empty,
-                            error.type = tracing::field::Empty,
-                        );
-                        let run_state = run_state.clone();
-                        async move {
-                            let Some(emit) = emit else {
-                                let io = NodeIo::quiet(&node.id)
-                                    .saving_to(saving)
-                                    .with_turns(inner.max_turns)
-                                    .with_run_state(run_state.clone());
-                                let run = node.node.run(input, &io).instrument(span.clone());
-                                let outcome = clock.within(budget, run).await;
-                                record_node(&span, &outcome);
-                                return (index, node, outcome);
-                            };
-                            emit(GraphEvent::NodeStarted {
-                                node: node.id.clone(),
-                            });
-                            let on_text = |text: &str| {
-                                emit(GraphEvent::Text {
-                                    node: node.id.clone(),
-                                    text: text.to_owned(),
-                                })
-                            };
-                            let on_question = |question: Question| {
-                                // The text stays out of telemetry, as Rig keeps
-                                // prompts out unless content recording is on.
-                                tracing::info!(graph.node = %node.id, "human.question");
-                                emit(GraphEvent::Question(question.pausing(clock)))
-                            };
-                            let io = NodeIo::streaming(&node.id, &on_text, &on_question)
-                                .saving_to(saving)
-                                .with_turns(inner.max_turns)
-                                .with_run_state(run_state.clone());
-                            let run = node.node.run(input, &io).instrument(span.clone());
-                            let outcome = clock.within(budget, run).await;
-                            record_node(&span, &outcome);
-                            let id = node.id.clone();
-                            emit(match &outcome {
-                                Some(Ok(output)) => GraphEvent::NodeFinished {
-                                    node: id,
-                                    output: output.text.clone(),
-                                },
-                                Some(Err(error)) => GraphEvent::NodeFailed {
-                                    node: id,
-                                    error: error.to_string(),
-                                },
-                                None => GraphEvent::NodeFailed {
-                                    node: id,
-                                    error: "did not finish in time".to_owned(),
-                                },
-                            });
-                            (index, node, outcome)
-                        }
-                    })
-                    .collect();
-                let mut remaining = ready.clone();
-                while let Some((index, node, outcome)) = batch.next().await {
-                    remaining.retain(|&other| other != index);
-                    let id = node.id.clone();
-                    *state.runs.entry(id.clone()).or_default() += 1;
-                    state.order.push(id.clone());
-                    match outcome {
-                        Some(Ok(output)) => {
-                            let NodeOutput {
-                                text, usage: spent, ..
-                            } = output;
-                            usage += spent;
-                            *state.finished.entry(id.clone()).or_default() += 1;
-                            state.outputs.insert(id, text);
-                            finished.push(index);
-                        }
-                        Some(Err(source)) => {
-                            tracing::warn!(graph.node = %id, kind = "node_failed", "graph node failed");
-                            failures.push(GraphFailure::Node { node: id, source });
-                        }
-                        None => failures.push(GraphFailure::NodeTimeout { node: id }),
-                    }
-                    // Saved as each node ends, so a stop mid-batch runs only
-                    // the nodes still running. The batch's end is saved by
-                    // the next batch's start, or the run's end.
-                    if !remaining.is_empty()
-                        && let Some((id, checkpoints)) = checkpoints
-                    {
-                        let counted = executions - remaining.len();
-                        let saved = snapshot(
-                            &state, &usage, &last, counted, &remaining, &finished, &failures,
-                        );
-                        if checkpoints.save(id, &saved).await.is_err() {
-                            tracing::warn!(
-                                kind = "checkpoint",
-                                "could not save a finished graph node"
-                            );
-                        }
-                    }
-                }
-            }
-            if !finished.is_empty() {
-                last = names(&finished);
-            }
-            ready = Vec::new();
-            for edge in &inner.edges {
-                if finished.contains(&edge.from) && !ready.contains(&edge.to) && edge.holds(&state)
-                {
-                    ready.push(edge.to);
-                }
-            }
-        }
-        if let Some((id, checkpoints)) = checkpoints
-            && !failures
-                .iter()
-                .any(|failure| matches!(failure, GraphFailure::Checkpoint { .. }))
-        {
-            // Finished, or the failed nodes to run again next time.
-            let saved = snapshot(&state, &usage, &last, executions, &[], &[], &failures);
-            if checkpoints.save(id, &saved).await.is_err() {
-                tracing::warn!(kind = "checkpoint", "could not save the graph run's end");
-            }
-        }
-        let run = GraphRun {
-            state,
-            last,
-            usage,
-            elapsed: before + started.elapsed(),
-        };
-        if failures.is_empty() {
-            Ok(run)
-        } else {
-            Err(GraphError { failures, run })
+            active_ms: millis(self.clock.active()),
+            elapsed_ms: millis(self.before + self.started.elapsed()),
         }
     }
 
-    /// The input of node `index`: the task, and the outputs that lead to it.
-    fn input(&self, index: usize, state: &GraphState) -> String {
-        let inner = &*self.inner;
-        let mut sources: Vec<(&str, &str)> = Vec::new();
-        for edge in inner.edges.iter().filter(|edge| edge.to == index) {
-            let Some(from) = inner.nodes.get(edge.from) else {
-                continue;
-            };
-            let from = from.id.as_str();
-            if let Some(output) = state.outputs.get(from)
-                && !sources.iter().any(|(seen, _)| *seen == from)
-                && edge.holds(state)
-            {
-                sources.push((from, output));
-            }
-        }
-        if sources.is_empty() {
-            return state.task.clone();
-        }
-        let mut text = format!(
-            "Original task: {}\n\nInputs from previous nodes:\n",
-            state.task
-        );
-        for (from, output) in sources {
-            let _ = write!(text, "\nFrom {from}:\n{output}\n");
-        }
-        text.trim_end().to_owned()
+    /// The ids of the nodes at `indices`.
+    fn names(&self, indices: &[usize]) -> Vec<String> {
+        indices
+            .iter()
+            .filter_map(|&index| self.inner.nodes.get(index))
+            .map(|node| node.id.clone())
+            .collect()
     }
+
+    fn into_outcome(self) -> Result<GraphRun, GraphError> {
+        let run = GraphRun {
+            state: self.state,
+            last: self.last,
+            usage: self.usage,
+            elapsed: self.before + self.started.elapsed(),
+        };
+        if self.failures.is_empty() {
+            Ok(run)
+        } else {
+            Err(GraphError {
+                failures: self.failures,
+                run,
+            })
+        }
+    }
+}
+
+/// Run one node of a batch. With an emitter, its start, text, questions and
+/// end are reported as they happen.
+async fn run_node<'a>(batch: &Batch<'a>, job: Job<'a>) -> Ran<'a> {
+    let Job {
+        index,
+        node,
+        input,
+        saving,
+        span,
+    } = job;
+    let outcome = match batch.emit {
+        None => {
+            let io = NodeIo::quiet(&node.id)
+                .saving_to(saving)
+                .with_turns(batch.inner.max_turns)
+                .with_run_state(batch.run_state.clone());
+            let run = node.node.run(input, &io).instrument(span.clone());
+            let outcome = batch.clock.within(batch.budget, run).await;
+            record_node(&span, &outcome);
+            outcome
+        }
+        Some(emit) => {
+            emit(GraphEvent::NodeStarted {
+                node: node.id.clone(),
+            });
+            let on_text = |text: &str| {
+                emit(GraphEvent::Text {
+                    node: node.id.clone(),
+                    text: text.to_owned(),
+                })
+            };
+            let on_question = |question: Question| {
+                // The text stays out of telemetry, as Rig keeps prompts out
+                // unless content recording is on.
+                tracing::info!(graph.node = %node.id, "human.question");
+                emit(GraphEvent::Question(question.pausing(&batch.clock)))
+            };
+            let io = NodeIo::streaming(&node.id, &on_text, &on_question)
+                .saving_to(saving)
+                .with_turns(batch.inner.max_turns)
+                .with_run_state(batch.run_state.clone());
+            let run = node.node.run(input, &io).instrument(span.clone());
+            let outcome = batch.clock.within(batch.budget, run).await;
+            record_node(&span, &outcome);
+            emit(match &outcome {
+                Some(Ok(output)) => GraphEvent::NodeFinished {
+                    node: node.id.clone(),
+                    output: output.text.clone(),
+                },
+                Some(Err(error)) => GraphEvent::NodeFailed {
+                    node: node.id.clone(),
+                    error: error.to_string(),
+                },
+                None => GraphEvent::NodeFailed {
+                    node: node.id.clone(),
+                    error: "did not finish in time".to_owned(),
+                },
+            });
+            outcome
+        }
+    };
+    Ran {
+        index,
+        node,
+        outcome,
+    }
+}
+
+/// The batch a resumed run runs next (the nodes it had not run, and those
+/// that failed), and the nodes of the batch it stopped in that had finished.
+fn resume_nodes(inner: &Inner, saved: &Saved) -> Result<(Vec<usize>, Vec<usize>), CheckpointError> {
+    Ok((
+        node_indices(inner, saved.ready.iter().chain(&saved.failed))?,
+        node_indices(inner, saved.batch_done.iter())?,
+    ))
+}
+
+/// The indices of the nodes named by `ids`, each once, in order.
+fn node_indices<'s>(
+    inner: &Inner,
+    ids: impl Iterator<Item = &'s String>,
+) -> Result<Vec<usize>, CheckpointError> {
+    let mut found = Vec::new();
+    for id in ids {
+        let index = inner
+            .nodes
+            .iter()
+            .position(|node| node.id == *id)
+            .ok_or_else(|| CheckpointError::UnknownNode(id.clone()))?;
+        if !found.contains(&index) {
+            found.push(index);
+        }
+    }
+    Ok(found)
+}
+
+/// The error of a run that a checkpoint ends before it runs any node.
+fn checkpoint_failure(
+    error: CheckpointError,
+    state: GraphState,
+    before: Duration,
+    started: Instant,
+) -> GraphError {
+    GraphError {
+        failures: vec![GraphFailure::Checkpoint { error }],
+        run: GraphRun {
+            state,
+            last: Vec::new(),
+            usage: Usage::default(),
+            elapsed: before + started.elapsed(),
+        },
+    }
+}
+
+/// The input of node `index`: the task, and the outputs that lead to it.
+fn node_input(inner: &Inner, index: usize, state: &GraphState) -> String {
+    let mut sources: Vec<(&str, &str)> = Vec::new();
+    for edge in inner.edges.iter().filter(|edge| edge.to == index) {
+        let Some(from) = inner.nodes.get(edge.from) else {
+            continue;
+        };
+        let from = from.id.as_str();
+        if let Some(output) = state.outputs.get(from)
+            && !sources.iter().any(|(seen, _)| *seen == from)
+            && edge.holds(state)
+        {
+            sources.push((from, output));
+        }
+    }
+    if sources.is_empty() {
+        return state.task.clone();
+    }
+    let mut text = format!(
+        "Original task: {}\n\nInputs from previous nodes:\n",
+        state.task
+    );
+    for (from, output) in sources {
+        let _ = write!(text, "\nFrom {from}:\n{output}\n");
+    }
+    text.trim_end().to_owned()
 }
 
 impl Node for Graph {
@@ -1103,12 +1311,7 @@ impl Node for Graph {
         io: &'a NodeIo<'a>,
     ) -> WasmBoxedFuture<'a, Result<NodeOutput, NodeError>> {
         Box::pin(async move {
-            let saving = io.saving().map(|saving| {
-                let checkpoints = self.inner.checkpoints.clone();
-                let checkpoints =
-                    checkpoints.unwrap_or_else(|| saving.checkpoints.with_kind("graph"));
-                Saving::new(checkpoints, saving.run_id.clone())
-            });
+            let saving = nested_saving(io, self.inner.checkpoints.as_ref(), "graph");
             let emit = |event| match event {
                 GraphEvent::Text { text, .. } => io.text(&text),
                 GraphEvent::Question(question) => io.forward(question),

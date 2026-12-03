@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rig_agent::Agent;
-use rig_agent::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
+use rig_agent::agent::{
+    AgentHook, AgentRunner, HookContext, OutcomeAction, OutcomeEvent, PromptResponse,
+};
 use rig_agent::completion::PromptError;
 use rig_core::completion::{AssistantContent, Usage};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
@@ -21,6 +23,9 @@ use crate::checkpoint::{CheckpointError, Checkpoints, Journal, Saving};
 use crate::events::{Emit, events, stream_agent};
 use crate::human::{Clock, Question, answer};
 use crate::node::{Meter, Node, NodeError, NodeIo, NodeOutput, in_conversation, turn_budget};
+use crate::run_common::{
+    instrumented, load_saved, millis, nested_saving, save_or_warn, saving_for,
+};
 
 /// The model calls one agent's run may make unless the swarm or graph sets
 /// another number.
@@ -415,10 +420,6 @@ struct Saved {
     elapsed_ms: u64,
 }
 
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
 impl Trail {
     fn fail(self, reason: SwarmFailure) -> SwarmError {
         SwarmError {
@@ -487,13 +488,12 @@ impl SwarmFailure {
 impl Swarm {
     /// Run the swarm on `task` until an agent answers.
     pub async fn run(&self, task: impl Into<String>) -> Result<SwarmRun, SwarmError> {
-        let span = run_span(&self.inner.entry.name, None);
-        let outcome = self
-            .run_task(task.into(), None, false, None)
-            .instrument(span.clone())
-            .await;
-        record_outcome(&span, &outcome);
-        outcome
+        instrumented(
+            run_span(&self.inner.entry.name, None),
+            self.run_task(task.into(), None, false, None),
+            record_outcome,
+        )
+        .await
     }
 
     /// Run the swarm as run `run_id`: resume it from its last checkpoint if
@@ -511,13 +511,17 @@ impl Swarm {
         run_id: &str,
         task: impl Into<String>,
     ) -> Result<SwarmRun, SwarmError> {
-        let span = run_span(&self.inner.entry.name, Some(run_id));
-        let outcome = self
-            .run_task(task.into(), self.saving(Some(run_id)), false, None)
-            .instrument(span.clone())
-            .await;
-        record_outcome(&span, &outcome);
-        outcome
+        instrumented(
+            run_span(&self.inner.entry.name, Some(run_id)),
+            self.run_task(
+                task.into(),
+                saving_for(self.inner.checkpoints.as_ref(), Some(run_id)),
+                false,
+                None,
+            ),
+            record_outcome,
+        )
+        .await
     }
 
     /// Run the swarm on `task`, reporting each turn, the text its model
@@ -569,27 +573,21 @@ impl Swarm {
                 let emit = move |event| {
                     let _ = sender.send(event);
                 };
-                let outcome = self
-                    .run_task(task, self.saving(run_id), false, Some(&emit))
-                    .instrument(span.clone())
-                    .await;
-                record_outcome(&span, &outcome);
-                outcome
+                let saving = saving_for(self.inner.checkpoints.as_ref(), run_id);
+                instrumented(
+                    span,
+                    self.run_task(task, saving, false, Some(&emit)),
+                    record_outcome,
+                )
+                .await
             },
             |outcome| SwarmEvent::Finished(Box::new(outcome)),
         )
     }
 
-    /// Where run `run_id` keeps its progress, if the swarm has a store.
-    fn saving(&self, run_id: Option<&str>) -> Option<Saving> {
-        run_id
-            .zip(self.inner.checkpoints.clone())
-            .map(|(id, checkpoints)| Saving::new(checkpoints, id))
-    }
-
-    /// Run `task`, saving to `saving`. A `nested` run (a graph node) that
-    /// finished before answers as it did, rather than starting over: its
-    /// graph lost track of it.
+    /// Run `task`, resuming from `saving` when it has a checkpoint. A `nested`
+    /// run (a graph node) that finished before answers as it did, rather than
+    /// starting over: its graph lost track of it.
     async fn run_task(
         &self,
         task: String,
@@ -597,313 +595,459 @@ impl Swarm {
         nested: bool,
         emit: Option<Emit<'_, SwarmEvent>>,
     ) -> Result<SwarmRun, SwarmError> {
-        let inner = &*self.inner;
         let started = Instant::now();
-        let checkpoints = saving
-            .as_ref()
-            .map(|saving| (saving.run_id.as_str(), &saving.checkpoints));
-        let saved = match checkpoints {
-            Some((id, checkpoints)) => match checkpoints.load::<Saved>(id).await {
-                Ok(Some(Saved {
-                    finished: true,
-                    answer: Some(answer),
-                    current,
-                    trail,
-                    elapsed_ms,
-                    ..
-                })) if nested => {
-                    return Ok(SwarmRun {
-                        answer,
-                        agent: current,
-                        agents: trail.agents,
-                        handoffs: trail.handoffs,
-                        usage: trail.usage,
-                        elapsed: Duration::from_millis(elapsed_ms),
-                    });
-                }
-                Ok(saved) => saved.filter(|saved| !saved.finished),
-                Err(error) => {
-                    return Err(Trail::default().fail(SwarmFailure::Checkpoint { error }));
-                }
-            },
-            None => None,
-        };
-        let (task, mut trail, mut current, mut message, clock, before) = match saved {
-            None => (
-                task,
-                Trail::default(),
-                Arc::clone(&inner.entry),
-                None,
-                Clock::resumed(Duration::ZERO),
-                Duration::ZERO,
-            ),
-            Some(saved) => {
-                let Some(current) = inner
-                    .members
-                    .iter()
-                    .find(|member| member.name == saved.current)
-                    .cloned()
-                else {
-                    let error = CheckpointError::UnknownAgent(saved.current);
-                    return Err(saved.trail.fail(SwarmFailure::Checkpoint { error }));
-                };
-                tracing::info!(agent = %saved.current, handoffs = saved.trail.handoffs.len(), "swarm run resumed");
-                if let Some(emit) = emit {
-                    emit(SwarmEvent::Resumed {
-                        agent: saved.current.clone(),
-                        handoffs: saved.trail.handoffs.len(),
-                    });
-                }
-                let clock = Clock::resumed(Duration::from_millis(saved.active_ms));
-                (
-                    saved.task,
-                    saved.trail,
-                    current,
-                    saved.message,
-                    clock,
-                    Duration::from_millis(saved.elapsed_ms),
-                )
-            }
-        };
-        let snapshot = |trail: &Trail,
-                        current: &str,
-                        message: &Option<String>,
-                        answer: Option<String>| Saved {
-            task: task.clone(),
-            finished: answer.is_some(),
-            answer,
-            current: current.to_owned(),
-            message: message.clone(),
-            trail: trail.clone(),
-            active_ms: millis(clock.active()),
-            elapsed_ms: millis(before + started.elapsed()),
+        let mut run = match Run::load(&self.inner, task, saving, nested, emit, started).await? {
+            Start::Answered(run) => return Ok(run),
+            Start::Run(run) => run,
         };
         loop {
-            let member = Arc::clone(&current);
-            if let Some((id, checkpoints)) = checkpoints {
-                let saved = snapshot(&trail, &member.name, &message, None);
-                if let Err(error) = checkpoints.save(id, &saved).await {
-                    return Err(trail.fail(SwarmFailure::Checkpoint { error }));
-                }
+            run.save_turn_start().await?;
+            run.start_turn()?;
+            if let Step::Answered(run) = run.turn().await? {
+                return Ok(run);
             }
-            trail.agents.push(member.name.clone());
-            if let Some(Repetition { window, min_unique }) = inner.repetition
-                && window > 0
-                && trail.agents.len() >= window
-            {
-                let recent = trail.agents.iter().rev().take(window);
-                let unique = recent.collect::<HashSet<_>>().len();
-                if unique < min_unique {
-                    return Err(trail.fail(SwarmFailure::Repetitive { window, unique }));
-                }
+        }
+    }
+}
+
+/// Where a swarm run starts: answered by its checkpoint, or to take turns.
+enum Start<'a> {
+    Answered(SwarmRun),
+    Run(Run<'a>),
+}
+
+/// What a turn leaves the run to do: end with an answer, or hand off.
+enum Step {
+    Answered(SwarmRun),
+    Handed,
+}
+
+/// One swarm run in progress: what it has done, whose turn is next, and
+/// where its progress is saved.
+struct Run<'a> {
+    inner: &'a Inner,
+    saving: Option<Saving>,
+    emit: Option<Emit<'a, SwarmEvent>>,
+    started: Instant,
+    /// The time the run counted before the process last stopped.
+    before: Duration,
+    clock: Clock,
+    task: String,
+    trail: Trail,
+    /// The agent whose turn comes next.
+    current: Arc<Member>,
+    /// The message of the handoff that brought the run to `current`.
+    message: Option<String>,
+}
+
+impl<'a> Run<'a> {
+    /// Resume the run from its checkpoint, or start it on `task`. A
+    /// checkpoint that cannot be read, or names an agent the swarm does not
+    /// have, fails the run before any turn runs.
+    async fn load(
+        inner: &'a Inner,
+        task: String,
+        saving: Option<Saving>,
+        nested: bool,
+        emit: Option<Emit<'a, SwarmEvent>>,
+        started: Instant,
+    ) -> Result<Start<'a>, SwarmError> {
+        let saved = match load_saved::<Saved>(saving.as_ref()).await {
+            Ok(Some(Saved {
+                finished: true,
+                answer: Some(answer),
+                current,
+                trail,
+                elapsed_ms,
+                ..
+            })) if nested => {
+                return Ok(Start::Answered(SwarmRun {
+                    answer,
+                    agent: current,
+                    agents: trail.agents,
+                    handoffs: trail.handoffs,
+                    usage: trail.usage,
+                    elapsed: Duration::from_millis(elapsed_ms),
+                }));
             }
-            let budget = inner
-                .agent_timeout
-                .min(inner.execution_timeout.saturating_sub(clock.active()));
-            let input = self.input(&member, &task, message.as_deref(), &trail);
-            let turn = Arc::new(Turn {
-                agent: member.name.clone(),
-                others: inner
-                    .members
-                    .iter()
-                    .filter(|other| other.name != member.name)
-                    .cloned()
-                    .collect(),
-                handoff: Mutex::new(None),
-                work: Mutex::new(Vec::new()),
-                questions: Mutex::new(None),
+            Ok(saved) => saved.filter(|saved| !saved.finished),
+            Err(error) => return Err(Trail::default().fail(SwarmFailure::Checkpoint { error })),
+        };
+        let Some(saved) = saved else {
+            return Ok(Start::Run(Run {
+                inner,
+                saving,
+                emit,
+                started,
+                before: Duration::ZERO,
+                clock: Clock::resumed(Duration::ZERO),
+                task,
+                trail: Trail::default(),
+                current: Arc::clone(&inner.entry),
+                message: None,
+            }));
+        };
+        let Some(current) = inner
+            .members
+            .iter()
+            .find(|member| member.name == saved.current)
+            .cloned()
+        else {
+            let error = CheckpointError::UnknownAgent(saved.current);
+            return Err(saved.trail.fail(SwarmFailure::Checkpoint { error }));
+        };
+        tracing::info!(agent = %saved.current, handoffs = saved.trail.handoffs.len(), "swarm run resumed");
+        if let Some(emit) = emit {
+            emit(SwarmEvent::Resumed {
+                agent: saved.current.clone(),
+                handoffs: saved.trail.handoffs.len(),
             });
-            let meter = Meter::default();
-            // Each turn is a conversation of its own: one cache key for it,
-            // the same when a resumed run repeats the turn.
-            let part = saving
-                .as_ref()
-                .map(|saving| saving.part("journal", "turn", trail.agents.len()));
-            let key = part.as_ref().map(|part| part.run_id.clone());
-            let prompt = member
-                .agent
-                .prompt(input)
-                .max_turns(turn_budget(&member.agent, inner.max_turns));
-            let mut runner = in_conversation(prompt, &member.agent, key)
-                .tool_context(ToolContext::new().with_scope(turn.clone()))
-                .add_hook(meter.clone());
-            if let Some(journal) = part {
-                // A resumed turn replays the tools it ran before, answers to
-                // ask_human included, rather than running them again.
-                match Journal::open(journal).await {
-                    Ok(journal) => runner = runner.add_hook(journal),
-                    Err(error) => return Err(trail.fail(SwarmFailure::Checkpoint { error })),
-                }
+        }
+        Ok(Start::Run(Run {
+            inner,
+            saving,
+            emit,
+            started,
+            before: Duration::from_millis(saved.elapsed_ms),
+            clock: Clock::resumed(Duration::from_millis(saved.active_ms)),
+            task: saved.task,
+            trail: saved.trail,
+            current,
+            message: saved.message,
+        }))
+    }
+
+    /// Save the progress before a turn starts. A failure ends the run.
+    async fn save_turn_start(&mut self) -> Result<(), SwarmError> {
+        let Some(saving) = &self.saving else {
+            return Ok(());
+        };
+        let saved = self.snapshot(None);
+        let result = saving.checkpoints.save(&saving.run_id, &saved).await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.fail(SwarmFailure::Checkpoint { error })),
+        }
+    }
+
+    /// Count the current agent's turn, and stop a run that keeps bouncing
+    /// among a few agents.
+    fn start_turn(&mut self) -> Result<(), SwarmError> {
+        self.trail.agents.push(self.current.name.clone());
+        if let Some(Repetition { window, min_unique }) = self.inner.repetition
+            && window > 0
+            && self.trail.agents.len() >= window
+        {
+            let recent = self.trail.agents.iter().rev().take(window);
+            let unique = recent.collect::<HashSet<_>>().len();
+            if unique < min_unique {
+                return Err(self.fail(SwarmFailure::Repetitive { window, unique }));
             }
-            let runner = runner.add_hook(StopOnHandoff(turn.clone()));
-            let run = async {
-                let Some(emit) = emit else {
-                    return runner.run().await;
-                };
-                emit(SwarmEvent::AgentStarted {
-                    agent: member.name.clone(),
-                });
-                let on_text = |text: &str| {
-                    emit(SwarmEvent::Text {
-                        agent: member.name.clone(),
-                        text: text.to_owned(),
-                    })
-                };
-                // Questions the agent's tool asks reach the run's reader
-                // while the agent waits.
-                let (asks, mut asked) = mpsc::unbounded_channel();
-                if inner.questions {
-                    *turn.asks() = Some(asks);
-                }
-                let mut agent = std::pin::pin!(stream_agent(runner, &on_text));
-                loop {
-                    tokio::select! {
-                        outcome = &mut agent => break outcome,
-                        Some(question) = asked.recv() => {
-                            // The question's text stays out of telemetry, as Rig
-                            // keeps prompts out unless content recording is on.
-                            tracing::info!(swarm.agent = %question.from(), "human.question");
-                            emit(SwarmEvent::Question(question.pausing(&clock)));
-                        }
-                    }
-                }
-            }
+        }
+        Ok(())
+    }
+
+    /// Take the current agent's turn, then act on how it ended.
+    async fn turn(&mut self) -> Result<Step, SwarmError> {
+        let member = Arc::clone(&self.current);
+        let budget = self.inner.agent_timeout.min(
+            self.inner
+                .execution_timeout
+                .saturating_sub(self.clock.active()),
+        );
+        let input = turn_input(
+            self.inner,
+            &member,
+            &self.task,
+            self.message.as_deref(),
+            &self.trail,
+        );
+        // The turn's tools and hand-off state, shared with the hooks.
+        let turn = Arc::new(Turn::new(self.inner, &member));
+        let meter = Meter::default();
+        let runner = self.runner(&member, input, &turn, &meter).await?;
+        let run = self
+            .run_agent(&member, &turn, runner)
             .instrument(tracing::info_span!("swarm.agent", swarm.agent = %member.name));
-            let outcome = clock.within(budget, run).await;
-            trail.usage += meter.total();
-            let handoff = turn.take();
-            match (outcome, handoff) {
-                (None, _) => {
-                    let agent = member.name.clone();
-                    return Err(trail.fail(SwarmFailure::Timeout { agent }));
-                }
-                (Some(_), Some((handoff, next))) => {
-                    if trail.handoffs.len() >= inner.max_handoffs {
-                        let limit = inner.max_handoffs;
-                        return Err(trail.fail(SwarmFailure::MaxHandoffs { limit }));
-                    }
-                    // A span event of the run: where the work went. The message is
-                    // prompt content, so only its length goes to telemetry.
-                    tracing::info!(
-                        swarm.from = %handoff.from,
-                        swarm.to = %handoff.to,
-                        swarm.message_chars = handoff.message.chars().count(),
-                        "swarm.handoff"
-                    );
-                    current = next;
-                    if let Some(context) = &handoff.context {
-                        trail.shared.push((handoff.from.clone(), context.clone()));
-                    }
-                    let work = turn.take_work();
-                    if !work.is_empty() {
-                        trail.work.push((handoff.from.clone(), work));
-                        trim_trail_work(&mut trail.work);
-                    }
-                    message = Some(handoff.message.clone());
-                    if let Some(emit) = emit {
-                        emit(SwarmEvent::Handoff(handoff.clone()));
-                    }
-                    trail.handoffs.push(handoff);
-                }
-                (Some(Ok(response)), None) => {
-                    if let Some((id, checkpoints)) = checkpoints {
-                        // The answer stands even if the mark is lost; the
-                        // next run_as then repeats the last turn.
-                        let saved =
-                            snapshot(&trail, &member.name, &message, Some(response.output()));
-                        if checkpoints.save(id, &saved).await.is_err() {
-                            tracing::warn!(
-                                kind = "checkpoint",
-                                "could not mark the swarm run finished"
-                            );
-                        }
-                    }
-                    return Ok(SwarmRun {
-                        answer: response.output(),
-                        agent: member.name.clone(),
-                        agents: trail.agents,
-                        handoffs: trail.handoffs,
-                        usage: trail.usage,
-                        elapsed: before + started.elapsed(),
-                    });
-                }
-                (Some(Err(source)), None) => {
-                    let agent = member.name.clone();
-                    let source = Box::new(source);
-                    return Err(trail.fail(SwarmFailure::Agent { agent, source }));
+        let outcome = self.clock.within(budget, run).await;
+        self.trail.usage += meter.total();
+        let handoff = turn.take();
+        self.conclude(&member, &turn, outcome, handoff).await
+    }
+
+    /// The agent run of a turn: the member's agent with the turn's tools,
+    /// the meter, the journal of a resumed run, and the handoff stop.
+    async fn runner(
+        &mut self,
+        member: &Member,
+        input: String,
+        turn: &Arc<Turn>,
+        meter: &Meter,
+    ) -> Result<AgentRunner, SwarmError> {
+        // Each turn is a conversation of its own: one cache key for it, the
+        // same when a resumed run repeats the turn.
+        let part = self
+            .saving
+            .as_ref()
+            .map(|saving| saving.part("journal", "turn", self.trail.agents.len()));
+        let key = part.as_ref().map(|part| part.run_id.clone());
+        let prompt = member
+            .agent
+            .prompt(input)
+            .max_turns(turn_budget(&member.agent, self.inner.max_turns));
+        let mut runner = in_conversation(prompt, &member.agent, key)
+            .tool_context(ToolContext::new().with_scope(turn.clone()))
+            .add_hook(meter.clone());
+        if let Some(journal) = part {
+            // A resumed turn replays the tools it ran before, answers to
+            // ask_human included, rather than running them again.
+            match Journal::open(journal).await {
+                Ok(journal) => runner = runner.add_hook(journal),
+                Err(error) => return Err(self.fail(SwarmFailure::Checkpoint { error })),
+            }
+        }
+        Ok(runner.add_hook(StopOnHandoff(turn.clone())))
+    }
+
+    /// Run the agent of a turn. With an emitter, its text is reported as it
+    /// is written, and the questions its tools ask are passed on while it
+    /// waits for the answers.
+    async fn run_agent(
+        &self,
+        member: &Member,
+        turn: &Arc<Turn>,
+        runner: AgentRunner,
+    ) -> Result<PromptResponse, PromptError> {
+        let Some(emit) = self.emit else {
+            return runner.run().await;
+        };
+        emit(SwarmEvent::AgentStarted {
+            agent: member.name.clone(),
+        });
+        let on_text = |text: &str| {
+            emit(SwarmEvent::Text {
+                agent: member.name.clone(),
+                text: text.to_owned(),
+            })
+        };
+        // Questions the agent's tool asks reach the run's reader while the
+        // agent waits.
+        let (asks, mut asked) = mpsc::unbounded_channel();
+        if self.inner.questions {
+            *turn.asks() = Some(asks);
+        }
+        let mut agent = std::pin::pin!(stream_agent(runner, &on_text));
+        loop {
+            tokio::select! {
+                outcome = &mut agent => break outcome,
+                Some(question) = asked.recv() => {
+                    // The question's text stays out of telemetry, as Rig
+                    // keeps prompts out unless content recording is on.
+                    tracing::info!(swarm.agent = %question.from(), "human.question");
+                    emit(SwarmEvent::Question(question.pausing(&self.clock)));
                 }
             }
         }
     }
 
-    /// The prompt an agent's turn starts with.
-    fn input(&self, current: &Member, task: &str, message: Option<&str>, trail: &Trail) -> String {
-        let members = &self.inner.members;
-        let mut text = String::new();
-        if let (Some(message), Some(last)) = (message, trail.handoffs.last()) {
-            let _ = write!(text, "Handoff from {}: {message}\n\n", last.from);
-        }
-        let _ = write!(text, "User request: {task}\n\n");
-        let before: &[String] = trail
-            .agents
-            .split_last()
-            .map(|(_, before)| before)
-            .unwrap_or_default();
-        if !before.is_empty() {
-            let _ = write!(
-                text,
-                "Agents who worked on this so far: {}\n\n",
-                before.join(" -> ")
-            );
-        }
-        if !trail.shared.is_empty() {
-            text.push_str("Shared by previous agents:\n");
-            for (agent, context) in &trail.shared {
-                let _ = writeln!(text, "- {agent}: {context}");
+    /// Act on how a turn ended: a timeout or a failed agent ends the run, a
+    /// handoff moves it on, and an answer ends it.
+    async fn conclude(
+        &mut self,
+        member: &Member,
+        turn: &Turn,
+        outcome: Option<Result<PromptResponse, PromptError>>,
+        handoff: Option<(Handoff, Arc<Member>)>,
+    ) -> Result<Step, SwarmError> {
+        match (outcome, handoff) {
+            (None, _) => Err(self.fail(SwarmFailure::Timeout {
+                agent: member.name.clone(),
+            })),
+            (Some(_), Some((handoff, next))) => {
+                self.hand_off(turn, handoff, next)?;
+                Ok(Step::Handed)
             }
-            text.push('\n');
+            (Some(Ok(response)), None) => Ok(Step::Answered(self.answer(response).await)),
+            (Some(Err(source)), None) => Err(self.fail(SwarmFailure::Agent {
+                agent: member.name.clone(),
+                source: Box::new(source),
+            })),
         }
-        for (agent, work) in &trail.work {
-            let _ = writeln!(text, "What {agent} wrote and read before handing off:");
-            for line in work {
-                let _ = writeln!(text, "{line}");
-            }
-            text.push('\n');
+    }
+
+    /// Move the run on to `next`, the agent the handoff named.
+    fn hand_off(
+        &mut self,
+        turn: &Turn,
+        handoff: Handoff,
+        next: Arc<Member>,
+    ) -> Result<(), SwarmError> {
+        if self.trail.handoffs.len() >= self.inner.max_handoffs {
+            let limit = self.inner.max_handoffs;
+            return Err(self.fail(SwarmFailure::MaxHandoffs { limit }));
         }
-        let others: Vec<&Member> = members
-            .iter()
-            .filter(|member| member.name != current.name)
-            .map(|member| &**member)
-            .collect();
-        if !others.is_empty() {
-            text.push_str("Other agents you can hand off to:\n");
-            for other in others {
-                match &other.description {
-                    Some(description) => {
-                        let _ = writeln!(text, "- {}: {description}", other.name);
-                    }
-                    None => {
-                        let _ = writeln!(text, "- {}", other.name);
-                    }
+        // A span event of the run: where the work went. The message is prompt
+        // content, so only its length goes to telemetry.
+        tracing::info!(
+            swarm.from = %handoff.from,
+            swarm.to = %handoff.to,
+            swarm.message_chars = handoff.message.chars().count(),
+            "swarm.handoff"
+        );
+        self.current = next;
+        if let Some(context) = &handoff.context {
+            self.trail
+                .shared
+                .push((handoff.from.clone(), context.clone()));
+        }
+        let work = turn.take_work();
+        if !work.is_empty() {
+            self.trail.work.push((handoff.from.clone(), work));
+            trim_trail_work(&mut self.trail.work);
+        }
+        self.message = Some(handoff.message.clone());
+        if let Some(emit) = self.emit {
+            emit(SwarmEvent::Handoff(handoff.clone()));
+        }
+        self.trail.handoffs.push(handoff);
+        Ok(())
+    }
+
+    /// End the run with the current agent's answer. The finished mark is
+    /// saved; a mark that cannot be saved is logged, and the answer stands.
+    async fn answer(&mut self, response: PromptResponse) -> SwarmRun {
+        if let Some(saving) = &self.saving {
+            let saved = self.snapshot(Some(response.output()));
+            save_or_warn(
+                &saving.checkpoints,
+                &saving.run_id,
+                &saved,
+                "could not mark the swarm run finished",
+            )
+            .await;
+        }
+        let trail = std::mem::take(&mut self.trail);
+        SwarmRun {
+            answer: response.output(),
+            agent: self.current.name.clone(),
+            agents: trail.agents,
+            handoffs: trail.handoffs,
+            usage: trail.usage,
+            elapsed: self.before + self.started.elapsed(),
+        }
+    }
+
+    /// The run as it stands, for its checkpoint, with `answer` once it has one.
+    fn snapshot(&self, answer: Option<String>) -> Saved {
+        Saved {
+            task: self.task.clone(),
+            finished: answer.is_some(),
+            answer,
+            current: self.current.name.clone(),
+            message: self.message.clone(),
+            trail: self.trail.clone(),
+            active_ms: millis(self.clock.active()),
+            elapsed_ms: millis(self.before + self.started.elapsed()),
+        }
+    }
+
+    /// End the run with `reason`, keeping what it did so far.
+    fn fail(&mut self, reason: SwarmFailure) -> SwarmError {
+        std::mem::take(&mut self.trail).fail(reason)
+    }
+}
+
+impl Turn {
+    /// A turn of `member`, which can hand off to every other member.
+    fn new(inner: &Inner, member: &Member) -> Self {
+        Self {
+            agent: member.name.clone(),
+            others: inner
+                .members
+                .iter()
+                .filter(|other| other.name != member.name)
+                .cloned()
+                .collect(),
+            handoff: Mutex::new(None),
+            work: Mutex::new(Vec::new()),
+            questions: Mutex::new(None),
+        }
+    }
+}
+
+/// The prompt an agent's turn starts with.
+fn turn_input(
+    inner: &Inner,
+    current: &Member,
+    task: &str,
+    message: Option<&str>,
+    trail: &Trail,
+) -> String {
+    let members = &inner.members;
+    let mut text = String::new();
+    if let (Some(message), Some(last)) = (message, trail.handoffs.last()) {
+        let _ = write!(text, "Handoff from {}: {message}\n\n", last.from);
+    }
+    let _ = write!(text, "User request: {task}\n\n");
+    let before: &[String] = trail
+        .agents
+        .split_last()
+        .map(|(_, before)| before)
+        .unwrap_or_default();
+    if !before.is_empty() {
+        let _ = write!(
+            text,
+            "Agents who worked on this so far: {}\n\n",
+            before.join(" -> ")
+        );
+    }
+    if !trail.shared.is_empty() {
+        text.push_str("Shared by previous agents:\n");
+        for (agent, context) in &trail.shared {
+            let _ = writeln!(text, "- {agent}: {context}");
+        }
+        text.push('\n');
+    }
+    for (agent, work) in &trail.work {
+        let _ = writeln!(text, "What {agent} wrote and read before handing off:");
+        for line in work {
+            let _ = writeln!(text, "{line}");
+        }
+        text.push('\n');
+    }
+    let others: Vec<&Member> = members
+        .iter()
+        .filter(|member| member.name != current.name)
+        .map(|member| &**member)
+        .collect();
+    if !others.is_empty() {
+        text.push_str("Other agents you can hand off to:\n");
+        for other in others {
+            match &other.description {
+                Some(description) => {
+                    let _ = writeln!(text, "- {}: {description}", other.name);
+                }
+                None => {
+                    let _ = writeln!(text, "- {}", other.name);
                 }
             }
-            let _ = write!(
-                text,
-                "\nIf you can complete the user request yourself, answer it: your answer is the \
-                 final one. Hand off only when another agent must do something you cannot, by \
-                 calling {HANDOFF_TOOL} with the agent's name and a message saying what it should \
-                 do; your turn ends there."
-            );
         }
-        if self.inner.questions {
-            let _ = write!(
-                text,
-                "\n\nIf you need a decision or a fact only the user has, call {ASK_TOOL} \
-                 with your question and wait for the answer."
-            );
-        }
-        text.trim_end().to_owned()
+        let _ = write!(
+            text,
+            "\nIf you can complete the user request yourself, answer it: your answer is the \
+             final one. Hand off only when another agent must do something you cannot, by \
+             calling {HANDOFF_TOOL} with the agent's name and a message saying what it should \
+             do; your turn ends there."
+        );
     }
+    if inner.questions {
+        let _ = write!(
+            text,
+            "\n\nIf you need a decision or a fact only the user has, call {ASK_TOOL} \
+             with your question and wait for the answer."
+        );
+    }
+    text.trim_end().to_owned()
 }
 
 impl Node for Swarm {
@@ -917,12 +1061,7 @@ impl Node for Swarm {
         io: &'a NodeIo<'a>,
     ) -> WasmBoxedFuture<'a, Result<NodeOutput, NodeError>> {
         Box::pin(async move {
-            let saving = io.saving().map(|saving| {
-                let checkpoints = self.inner.checkpoints.clone();
-                let checkpoints =
-                    checkpoints.unwrap_or_else(|| saving.checkpoints.with_kind("swarm"));
-                Saving::new(checkpoints, saving.run_id.clone())
-            });
+            let saving = nested_saving(io, self.inner.checkpoints.as_ref(), "swarm");
             let emit = |event| match event {
                 SwarmEvent::Text { text, .. } => io.text(&text),
                 SwarmEvent::Question(question) => io.forward(question),
