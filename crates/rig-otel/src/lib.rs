@@ -68,6 +68,7 @@ pub use aws::AwsError;
 pub use metrics::GenAiSemconv;
 pub use propagation::{extract, inject};
 pub use session::{AGENTCORE_SESSION_HEADER, SESSION_ID, agent_span, continue_trace, set_session};
+pub use tracing_opentelemetry::SetParentError;
 
 /// The instrumentation scope of everything this crate exports. AWS Bedrock
 /// AgentCore reads spans whose scope starts with

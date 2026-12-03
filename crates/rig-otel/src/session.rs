@@ -48,6 +48,14 @@ pub fn set_session(
 ///
 /// Returns an error, and changes nothing, when no OpenTelemetry layer is
 /// installed.
+///
+/// ```no_run
+/// # fn handle(headers: &http::HeaderMap) {
+/// // The span is the one the request handler runs in; it continues the caller's trace.
+/// let span = tracing::info_span!("handle");
+/// let _ = rig_otel::continue_trace(&span, headers, "conversation-1");
+/// # }
+/// ```
 pub fn continue_trace(
     span: &tracing::Span,
     headers: &http::HeaderMap,

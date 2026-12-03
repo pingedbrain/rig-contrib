@@ -143,6 +143,16 @@ impl TelemetryBuilder {
     /// config, so the exporters do not load a second one. Call it from inside
     /// a tokio runtime. [`aws_cloudwatch`](Self::aws_cloudwatch) does this with
     /// the default config.
+    ///
+    /// The config's region must be set, and it must have a credentials
+    /// provider. The credentials themselves are resolved when a request is
+    /// signed, not here.
+    ///
+    /// # Errors
+    ///
+    /// [`InitError::Aws`] with [`AwsError::NoRuntime`] outside a tokio runtime,
+    /// [`AwsError::NoRegion`] when `config` has no region, and
+    /// [`AwsError::NoCredentials`] when it has no credentials provider.
     pub fn aws_cloudwatch_with(self, config: &aws_config::SdkConfig) -> Result<Self, InitError> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| InitError::Aws(AwsError::NoRuntime))?;
