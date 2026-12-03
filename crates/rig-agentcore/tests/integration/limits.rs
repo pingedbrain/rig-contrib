@@ -5,12 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use rig_agent::{Agent, AgentBuilder};
 use rig_agentcore::{AgentCoreApp, SESSION_HEADER};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tokio::time::timeout;
 
 /// A tool that never returns, so the run that calls it stays open.
 struct Hang(Arc<Notify>);
@@ -234,5 +236,65 @@ async fn a_hung_summary_is_stopped_with_the_run_and_the_history_kept() {
         main.request_count(),
         2,
         "the stopped run never reached the model"
+    );
+}
+
+/// Bounds each wait in the disconnect test. A pass finishes far sooner.
+const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn an_sse_client_that_disconnects_mid_run_still_finishes_and_frees_its_slot() {
+    let gate = Arc::new(Notify::new());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::text("first"),
+            MockStreamEvent::tool_call("call-1", "hang", json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("after the gate"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("fresh"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let agent = AgentBuilder::new(model.clone())
+        .name("Slow")
+        .tool(Hang(Arc::clone(&gate)))
+        .default_max_turns(3)
+        .build();
+    let url = serve(AgentCoreApp::new(agent).max_concurrent_tasks(1)).await;
+
+    // The client reads the first event, then goes away while the run waits on
+    // its tool.
+    let mut body = invoke(&url, "s", "stream", true).await.bytes_stream();
+    let first = timeout(WAIT, body.next())
+        .await
+        .expect("the first event arrives")
+        .expect("the stream has an event")
+        .expect("the stream reads");
+    assert!(String::from_utf8_lossy(&first).contains("first"));
+    drop(body);
+
+    // With nobody reading, the run still goes on and finishes, which frees its
+    // slot. A new invocation is refused until then, so retry it until it runs.
+    gate.notify_one();
+    // The scripted model serves streamed turns only, so the next invocation streams too.
+    let fresh = timeout(WAIT, async {
+        loop {
+            let response = invoke(&url, "s", "next", true).await;
+            if response.status() == reqwest::StatusCode::OK {
+                return response.text().await.unwrap();
+            }
+        }
+    })
+    .await
+    .expect("the abandoned run released its slot");
+    assert!(fresh.contains(r#""response":"fresh""#), "{fresh}");
+    assert!(
+        sent(&model, 2).contains("after the gate"),
+        "the abandoned run finished and saved its answer"
     );
 }

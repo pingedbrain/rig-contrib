@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Fixed: a `/ws` run's events go through a bounded queue (`DEFAULT_EVENT_BUFFER`, 256 events, set with `AgentCoreApp::event_buffer`), so a client that reads slowly pauses the run instead of growing memory. `/invocations` streams are unchanged.
+
 ## 0.47.12 (2026-12-02)
 
 - Fixed: a `/ws` run no longer loses streamed text deltas when the client sends a ping during the run.

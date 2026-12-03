@@ -3,11 +3,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode};
 use futures::{SinkExt, StreamExt};
 use rig_agent::AgentBuilder;
+use rig_agent::agent::{AgentHook, HookContext, ObservationAction, TextDelta};
 use rig_agentcore::{AgentCoreApp, SESSION_HEADER};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
@@ -550,5 +552,85 @@ async fn pings_during_a_streamed_run_lose_no_deltas() {
         "a streamed delta was lost or reordered: got {} bytes, want {}",
         text.len(),
         expected.len()
+    );
+}
+
+/// Counts the text deltas the run has pulled from the model, and wakes the test
+/// when it pulls the `at`-th.
+struct Pulled {
+    count: Arc<AtomicUsize>,
+    at: usize,
+    reached: Arc<Notify>,
+}
+
+impl AgentHook for Pulled {
+    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> ObservationAction {
+        if self.count.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            self.reached.notify_one();
+        }
+        ObservationAction::Continue
+    }
+}
+
+/// The reply is this many deltas of this many bytes: 32 MB, well past what the
+/// kernel buffers for a socket nobody reads.
+const SLOW_DELTAS: usize = 8192;
+const SLOW_DELTA_BYTES: usize = 4096;
+
+/// How long the test holds the socket unread while the model streams.
+const SLOW_READER_HOLD: Duration = Duration::from_secs(2);
+
+#[tokio::test]
+async fn a_slow_reader_pauses_the_run_and_loses_no_deltas() {
+    let deltas: Vec<String> = (0..SLOW_DELTAS)
+        .map(|index| format!("{index:06}:{}", "x".repeat(SLOW_DELTA_BYTES)))
+        .collect();
+    let mut turn: Vec<MockStreamEvent> = deltas
+        .iter()
+        .map(|delta| MockStreamEvent::text(delta.clone()))
+        .collect();
+    turn.push(MockStreamEvent::final_response_with_default_usage());
+    let model = MockCompletionModel::from_stream_turns([turn]);
+    let count = Arc::new(AtomicUsize::new(0));
+    let reached = Arc::new(Notify::new());
+    let agent = AgentBuilder::new(model)
+        .add_hook(Pulled {
+            count: Arc::clone(&count),
+            at: SLOW_DELTAS,
+            reached: Arc::clone(&reached),
+        })
+        .build();
+    let address = serve(AgentCoreApp::new(agent)).await;
+    let mut socket = connect(address, None).await;
+    send(&mut socket, json!({"prompt": "long"}).to_string()).await;
+
+    // The socket is not read. Without a bound the run would pull every delta
+    // at once; with one it waits for the reader, so the last delta is never
+    // pulled inside the hold.
+    let finished = timeout(SLOW_READER_HOLD, reached.notified()).await;
+    let pulled = count.load(Ordering::SeqCst);
+    assert!(
+        finished.is_err() && pulled < SLOW_DELTAS,
+        "the run pulled {pulled} of {SLOW_DELTAS} deltas while the client was not reading"
+    );
+
+    // Reading resumes the run, and every delta arrives, in order.
+    let frames = timeout(RUN_LIMIT, frames_until_end(&mut socket))
+        .await
+        .expect("the run ends once the client reads");
+    // The whole answer is larger than one frame, so its final frame is the
+    // frame-limit error; the text came through the agent_text frames before it.
+    assert_eq!(
+        frames.last().and_then(|frame| frame.get("message_type")),
+        Some(&json!("error"))
+    );
+    let text: String = frames
+        .iter()
+        .filter_map(|frame| frame.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(
+        text == deltas.concat(),
+        "a delta was lost or reordered: got {} bytes",
+        text.len()
     );
 }

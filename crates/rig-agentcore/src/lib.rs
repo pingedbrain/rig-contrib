@@ -101,6 +101,12 @@ pub const DEFAULT_HISTORY_TOKENS: usize = 32_000;
 /// extractor already applied. A larger body gets 413.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
+/// How many events a `/ws` run may hold for its client by default. Once that
+/// many are waiting unread, the run pauses until the client reads, so a slow
+/// client bounds the run's memory. Change it with
+/// [`AgentCoreApp::event_buffer`].
+pub const DEFAULT_EVENT_BUFFER: usize = 256;
+
 pub use busy::BusyGuard;
 /// The session stores and history windows conversations are kept with.
 pub use rig_memory;
@@ -140,6 +146,7 @@ struct Inner {
     slots: Option<Arc<Semaphore>>,
     max_run: Option<Duration>,
     max_request_bytes: usize,
+    event_buffer: usize,
     busy: Arc<Busy>,
 }
 
@@ -178,6 +185,7 @@ impl AgentCoreApp {
                 slots: None,
                 max_run: None,
                 max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+                event_buffer: DEFAULT_EVENT_BUFFER,
                 busy: Busy::new(),
             }),
         }
@@ -330,10 +338,22 @@ impl AgentCoreApp {
     /// A `/invocations` stream whose client disconnects is not cancelled: its
     /// run goes on until it ends or [`max_run_duration`](Self::max_run_duration)
     /// stops it, and it holds its slot until then. A `/ws` client that
-    /// disconnects cancels its run.
+    /// disconnects cancels its run. A `/ws` client that stops reading holds
+    /// its run, and so its slot, until it reads again, disconnects, or
+    /// `max_run_duration` stops the run.
     #[must_use]
     pub fn max_concurrent_tasks(self, max: usize) -> Self {
         self.rebuild(|inner| inner.slots = Some(Arc::new(Semaphore::new(max.max(1)))))
+    }
+
+    /// Hold at most `events` events for a `/ws` client that has not read them
+    /// yet (at least one). Past that, the run waits for the client to read, so
+    /// the run's memory stays bounded. Defaults to [`DEFAULT_EVENT_BUFFER`].
+    /// `/invocations` streams are not paced by their client, so this does not
+    /// apply to them.
+    #[must_use]
+    pub fn event_buffer(self, events: usize) -> Self {
+        self.rebuild(|inner| inner.event_buffer = events.max(1))
     }
 
     /// Stop an invocation that runs longer than `max`, counting the summarizing
@@ -718,11 +738,13 @@ fn stream(app: AgentCoreApp, run: Run) -> Response {
 /// The run's events as JSON objects: `{"text": ...}` as the model writes, then
 /// `{"response": ...}` with the whole answer, or `{"error": ...}`. The run goes
 /// on in a spawned task; the receiver ends when it does.
-fn events(
-    app: AgentCoreApp,
-    run: Run,
-    cancel_on_disconnect: bool,
-) -> mpsc::UnboundedReceiver<serde_json::Value> {
+///
+/// A `/ws` run (`cancel_on_disconnect`) queues its events in a bounded channel
+/// and is cancelled when its receiver drops. A `/invocations` stream queues
+/// them without a bound: its run must finish even when the client has gone, and
+/// a stream cannot tell a stalled client from a dead one, so the run never waits
+/// on its reader.
+fn events(app: AgentCoreApp, run: Run, cancel_on_disconnect: bool) -> Events {
     let Run {
         session,
         prompt,
@@ -730,7 +752,13 @@ fn events(
         slot,
         busy,
     } = run;
-    let (sender, receiver) = mpsc::unbounded_channel::<serde_json::Value>();
+    let (sink, events) = if cancel_on_disconnect {
+        let (sender, receiver) = mpsc::channel(app.inner.event_buffer);
+        (Sink::Bounded(sender), Events::Bounded(receiver))
+    } else {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Sink::Unbounded(sender), Events::Unbounded(receiver))
+    };
     tokio::spawn(
         async move {
             let _slot = slot;
@@ -741,12 +769,12 @@ fn events(
                 Ok(Ok(history)) => history,
                 Ok(Err(failure)) => {
                     tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not load the conversation");
-                    let _ = sender.send(json!({"error": "the conversation could not be loaded"}));
+                    sink.send(json!({"error": "the conversation could not be loaded"}), deadline).await;
                     return;
                 }
                 Err(_) => {
                     tracing::warn!(max = ?inner.max_run, "agent run took too long");
-                    let _ = sender.send(json!({"error": timeout_text(inner.max_run)}));
+                    sink.offer(json!({"error": timeout_text(inner.max_run)}));
                     return;
                 }
             };
@@ -761,7 +789,7 @@ fn events(
                 // on /ws). Saving a finished answer is not, so it is always kept.
                 let next = if cancel_on_disconnect {
                     tokio::select! {
-                        () = sender.closed() => return,
+                        () = sink.closed() => return,
                         next = within(deadline, run.next()) => next,
                     }
                 } else {
@@ -772,7 +800,7 @@ fn events(
                     Ok(None) => break,
                     Err(_) => {
                         tracing::warn!(max = ?inner.max_run, "agent run took too long");
-                        let _ = sender.send(json!({"error": timeout_text(inner.max_run)}));
+                        sink.offer(json!({"error": timeout_text(inner.max_run)}));
                         return;
                     }
                 };
@@ -780,28 +808,94 @@ fn events(
                     Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
                         StreamEvent::Text { text, .. },
                     ))) => {
-                        let _ = sender.send(json!({"text": text}));
+                        // Waits here while a full /ws queue waits for its client.
+                        if !sink.send(json!({"text": text}), deadline).await {
+                            tracing::warn!(max = ?inner.max_run, "agent run took too long");
+                            return;
+                        }
                     }
                     Ok(MultiTurnStreamItem::FinalResponse(response)) => {
                         save(inner, &session, response.messages.clone()).await;
                         let answer = response.output();
                         record_answer(inner.records_invocation_content(), &answer);
-                        let _ = sender.send(json!({"response": answer}));
+                        sink.send(json!({"response": answer}), deadline).await;
                         return;
                     }
                     Ok(_) => {}
                     Err(failure) => {
                         tracing::warn!(error = %logged(inner.records_invocation_content(), "run_failed", &failure), "agent run failed");
-                        let _ = sender.send(json!({"error": "the agent run failed"}));
+                        sink.send(json!({"error": "the agent run failed"}), deadline).await;
                         return;
                     }
                 }
             }
-            let _ = sender.send(json!({"error": "the agent run ended without an answer"}));
+            sink.send(json!({"error": "the agent run ended without an answer"}), deadline).await;
         }
         .instrument(span),
     );
-    receiver
+    events
+}
+
+/// The producing end of a run's events.
+enum Sink {
+    /// A `/ws` run: a bounded queue, so the run waits for a slow client.
+    Bounded(mpsc::Sender<serde_json::Value>),
+    /// A `/invocations` stream: an unbounded queue, so the run never waits.
+    Unbounded(mpsc::UnboundedSender<serde_json::Value>),
+}
+
+impl Sink {
+    /// Queue `event`. A full bounded queue makes this wait, which is the
+    /// backpressure. The wait ends at `deadline`, and the result is false then.
+    /// A reader that has gone is not a reason to stop: the run carries on, and
+    /// its answer is still saved.
+    async fn send(&self, event: serde_json::Value, deadline: Option<tokio::time::Instant>) -> bool {
+        match self {
+            Self::Bounded(sender) => within(deadline, sender.send(event)).await.is_ok(),
+            Self::Unbounded(sender) => {
+                let _ = sender.send(event);
+                true
+            }
+        }
+    }
+
+    /// Queue `event` if there is room, without waiting. This is the error that
+    /// ends a run past its deadline: with a full queue the reader is not
+    /// reading, so it would not see the error anyway.
+    fn offer(&self, event: serde_json::Value) {
+        match self {
+            Self::Bounded(sender) => {
+                let _ = sender.try_send(event);
+            }
+            Self::Unbounded(sender) => {
+                let _ = sender.send(event);
+            }
+        }
+    }
+
+    /// Resolves when the reader has gone.
+    async fn closed(&self) {
+        match self {
+            Self::Bounded(sender) => sender.closed().await,
+            Self::Unbounded(sender) => sender.closed().await,
+        }
+    }
+}
+
+/// The receiving end of a run's events, matching its [`Sink`].
+enum Events {
+    Bounded(mpsc::Receiver<serde_json::Value>),
+    Unbounded(mpsc::UnboundedReceiver<serde_json::Value>),
+}
+
+impl Events {
+    /// Cancel-safe, as both channel receives are.
+    async fn recv(&mut self) -> Option<serde_json::Value> {
+        match self {
+            Self::Bounded(receiver) => receiver.recv().await,
+            Self::Unbounded(receiver) => receiver.recv().await,
+        }
+    }
 }
 
 /// A text message on `/ws`: the `/invocations` body, with the session it
@@ -815,9 +909,10 @@ struct WsRequest {
 /// `GET /ws`: a WebSocket where each text message is one `/invocations` body
 /// and the answer comes back as frames carrying the same events as the
 /// server-sent ones, plus `session_id` and `message_type`. Each message is
-/// limited to `max_request_bytes`. A client that reads slowly does not slow
-/// the run: its events queue in memory until the run ends or
-/// `max_run_duration` stops it.
+/// limited to `max_request_bytes`. Events wait in a bounded queue of
+/// [`AgentCoreApp::event_buffer`] events: a client that reads slowly makes the
+/// run wait, so memory stays bounded, until the client reads or
+/// `max_run_duration` stops the run.
 async fn socket(
     State(app): State<AgentCoreApp>,
     headers: HeaderMap,
@@ -921,7 +1016,7 @@ async fn converse(
 /// The run in flight on a connection.
 struct Running {
     session: String,
-    events: mpsc::UnboundedReceiver<serde_json::Value>,
+    events: Events,
     /// Text read but not yet sent. It lives here, not in [`next_event`], so a
     /// call that is dropped mid-gather loses nothing.
     pending: String,
