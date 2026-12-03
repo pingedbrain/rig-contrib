@@ -501,15 +501,7 @@ pub(crate) fn run(
         let _permit = permit;
         let Plan { thread_id, run_id, history, prompt, documents, frontend } = plan;
         let mut guard = OutcomeGuard { span: span.clone(), recorded: false };
-        let tools: Vec<FrontendTool> = match &shared.source {
-            Source::Fixed(_) => {
-                if !frontend.is_empty() {
-                    tracing::debug!(run = %run_id, "frontend tools are ignored: the server was built with AgUiServer::new");
-                }
-                Vec::new()
-            }
-            Source::Factory { backend, .. } => accepted(frontend, backend, &run_id),
-        };
+        let tools = run_tools(&shared.source, frontend, &run_id);
         let names: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
         let mut mapper = Mapper::new(&thread_id, &run_id, shared.reasoning, names.clone());
         yield sse(&mapper.started());
@@ -569,50 +561,80 @@ pub(crate) fn run(
                         break Ending::Answered;
                     }
                 }
-                Ok(Some(Err(error))) => {
-                    if matches!(error, PromptError::Cancelled { .. }) {
-                        // Stopped by our frontend hook, or by some other hook:
-                        // only the first is a frontend stop.
-                        break if stopped.load(Ordering::SeqCst) {
-                            Ending::Pending
-                        } else {
-                            Ending::Cancelled
-                        };
-                    }
-                    let (code, message) = failure(&error);
-                    break Ending::Failed(code, message);
-                }
+                Ok(Some(Err(error))) => break error_ending(&error, &stopped),
             }
         };
         // The model connection is no longer needed: close it before the
         // terminal events, not when this stream is dropped.
         drop(stream);
 
-        let events = match ending {
-            Ending::Answered => {
-                guard.record("success");
-                mapper.finish(Outcome::Success { pending_tool_call_ids: None })
-            }
-            Ending::Pending => {
-                let (mut events, pending) = mapper.frontend_stop();
-                guard.record("pending_tools");
-                events.extend(mapper.finish(Outcome::Success {
-                    pending_tool_call_ids: (!pending.is_empty()).then_some(pending),
-                }));
-                events
-            }
-            Ending::Cancelled => {
-                guard.record("cancelled");
-                mapper.finish(Outcome::Cancelled)
-            }
-            Ending::Failed(code, message) => {
-                tracing::warn!(parent: &span, code, "an AG-UI run failed");
-                guard.record("error");
-                mapper.fail(code, message)
-            }
-        };
-        for event in events {
+        for event in finish_run(ending, &mut mapper, &mut guard, &span) {
             yield sse(&event);
+        }
+    }
+}
+
+/// The tools of the client that this run may use. A fixed server takes none;
+/// a factory server takes the ones `accepted` keeps.
+fn run_tools(source: &Source, frontend: Vec<FrontendTool>, run_id: &str) -> Vec<FrontendTool> {
+    match source {
+        Source::Fixed(_) => {
+            if !frontend.is_empty() {
+                tracing::debug!(run = %run_id, "frontend tools are ignored: the server was built with AgUiServer::new");
+            }
+            Vec::new()
+        }
+        Source::Factory { backend, .. } => accepted(frontend, backend, run_id),
+    }
+}
+
+/// How a run ends when its stream reports an error. A cancellation is a
+/// frontend stop only when our hook made it; any other is a plain cancel.
+fn error_ending(error: &PromptError, stopped: &AtomicBool) -> Ending {
+    if matches!(error, PromptError::Cancelled { .. }) {
+        // Stopped by our frontend hook, or by some other hook:
+        // only the first is a frontend stop.
+        return if stopped.load(Ordering::SeqCst) {
+            Ending::Pending
+        } else {
+            Ending::Cancelled
+        };
+    }
+    let (code, message) = failure(error);
+    Ending::Failed(code, message)
+}
+
+/// The terminal events of a run: what is open is closed, then the run ends
+/// as `ending` says. Records the run's outcome on the span guard.
+fn finish_run(
+    ending: Ending,
+    mapper: &mut Mapper,
+    guard: &mut OutcomeGuard,
+    span: &tracing::Span,
+) -> Vec<Event> {
+    match ending {
+        Ending::Answered => {
+            guard.record("success");
+            mapper.finish(Outcome::Success {
+                pending_tool_call_ids: None,
+            })
+        }
+        Ending::Pending => {
+            let (mut events, pending) = mapper.frontend_stop();
+            guard.record("pending_tools");
+            events.extend(mapper.finish(Outcome::Success {
+                pending_tool_call_ids: (!pending.is_empty()).then_some(pending),
+            }));
+            events
+        }
+        Ending::Cancelled => {
+            guard.record("cancelled");
+            mapper.finish(Outcome::Cancelled)
+        }
+        Ending::Failed(code, message) => {
+            tracing::warn!(parent: span, code, "an AG-UI run failed");
+            guard.record("error");
+            mapper.fail(code, message)
         }
     }
 }
