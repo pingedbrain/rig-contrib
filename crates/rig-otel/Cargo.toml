@@ -30,7 +30,7 @@ tokio = { version = "1.54.1", features = ["rt"], optional = true }
 http = "1"
 opentelemetry = "0.32"
 opentelemetry-http = "0.32"
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "metrics", "http-proto", "http-json", "reqwest-blocking-client"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "http-json", "reqwest-blocking-client"], optional = true }
 opentelemetry_sdk = "0.32"
 thiserror = "2"
 tracing = "0.1"
