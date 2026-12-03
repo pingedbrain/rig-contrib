@@ -1,11 +1,11 @@
 //! The plumbing that a graph run and a swarm run share: the span a run is
-//! recorded on, loading and saving its checkpoint, and the store of a nested
-//! run. What differs between the two stays in `graph.rs` and `swarm.rs`.
+//! recorded on, loading and saving its checkpoint, and where a graph or swarm
+//! that is a node saves. What differs between the two stays in `graph.rs` and
+//! `swarm.rs`.
 
 use std::future::Future;
 use std::time::Duration;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
@@ -58,19 +58,6 @@ pub(crate) async fn load_saved<T: DeserializeOwned>(
     match saving {
         Some(saving) => saving.checkpoints.load(&saving.run_id).await,
         None => Ok(None),
-    }
-}
-
-/// Save a checkpoint whose failure the run survives. The failure is logged at
-/// `warn` with its kind only, never with the error text, and the run goes on.
-pub(crate) async fn save_or_warn<T: Serialize>(
-    checkpoints: &Checkpoints,
-    id: &str,
-    state: &T,
-    message: &'static str,
-) {
-    if checkpoints.save(id, state).await.is_err() {
-        tracing::warn!(kind = "checkpoint", "{message}");
     }
 }
 

@@ -18,9 +18,7 @@ use crate::checkpoint::{CheckpointError, Checkpoints, Saving};
 use crate::events::{Emit, events};
 use crate::human::{Clock, Question};
 use crate::node::{Node, NodeError, NodeIo, NodeOutput};
-use crate::run_common::{
-    instrumented, load_saved, millis, nested_saving, save_or_warn, saving_for,
-};
+use crate::run_common::{instrumented, load_saved, millis, nested_saving, saving_for};
 use crate::swarm::DEFAULT_MAX_TURNS;
 
 /// An edge's condition.
@@ -893,6 +891,21 @@ impl<'a> Run<'a> {
                 failures: Vec::new(),
             }));
         };
+        Ok(Start::Run(Run::resumed(
+            inner, saving, emit, run_state, started, saved,
+        )?))
+    }
+
+    /// The run resumed from `saved`: the nodes that had not run or had failed
+    /// run next, and the time it counted before it stopped carries on.
+    fn resumed(
+        inner: &'a Inner,
+        saving: Option<Saving>,
+        emit: Option<Emit<'a, GraphEvent>>,
+        run_state: RunState,
+        started: Instant,
+        saved: Saved,
+    ) -> Result<Self, GraphError> {
         let before = Duration::from_millis(saved.elapsed_ms);
         let (ready, carried) = match resume_nodes(inner, &saved) {
             Ok(nodes) => nodes,
@@ -906,7 +919,7 @@ impl<'a> Run<'a> {
         }
         let mut state = saved.state;
         state.run = run_state.clone();
-        Ok(Start::Run(Run {
+        Ok(Run {
             inner,
             saving,
             emit,
@@ -922,7 +935,7 @@ impl<'a> Run<'a> {
             carried,
             finished: Vec::new(),
             failures: Vec::new(),
-        }))
+        })
     }
 
     /// Run batches until none is left, or a batch stops the run.
@@ -1075,13 +1088,18 @@ impl<'a> Run<'a> {
     async fn save_progress(&self, counted: usize, ready: &[usize]) {
         if let Some(saving) = &self.saving {
             let saved = self.snapshot(counted, ready, &self.finished);
-            save_or_warn(
-                &saving.checkpoints,
-                &saving.run_id,
-                &saved,
-                "could not save a finished graph node",
-            )
-            .await;
+            if saving
+                .checkpoints
+                .save(&saving.run_id, &saved)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    target: "rig_multiagent::graph",
+                    kind = "checkpoint",
+                    "could not save a finished graph node"
+                );
+            }
         }
     }
 
@@ -1096,13 +1114,18 @@ impl<'a> Run<'a> {
             && !checkpoint_failed
         {
             let saved = self.snapshot(self.executions, &[], &[]);
-            save_or_warn(
-                &saving.checkpoints,
-                &saving.run_id,
-                &saved,
-                "could not save the graph run's end",
-            )
-            .await;
+            if saving
+                .checkpoints
+                .save(&saving.run_id, &saved)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    target: "rig_multiagent::graph",
+                    kind = "checkpoint",
+                    "could not save the graph run's end"
+                );
+            }
         }
     }
 
@@ -1141,6 +1164,7 @@ impl<'a> Run<'a> {
             .collect()
     }
 
+    /// The run's outcome: what it did, with its failures if any.
     fn into_outcome(self) -> Result<GraphRun, GraphError> {
         let run = GraphRun {
             state: self.state,

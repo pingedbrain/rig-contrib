@@ -23,9 +23,7 @@ use crate::checkpoint::{CheckpointError, Checkpoints, Journal, Saving};
 use crate::events::{Emit, events, stream_agent};
 use crate::human::{Clock, Question, answer};
 use crate::node::{Meter, Node, NodeError, NodeIo, NodeOutput, in_conversation, turn_budget};
-use crate::run_common::{
-    instrumented, load_saved, millis, nested_saving, save_or_warn, saving_for,
-};
+use crate::run_common::{instrumented, load_saved, millis, nested_saving, saving_for};
 
 /// The model calls one agent's run may make unless the swarm or graph sets
 /// another number.
@@ -918,13 +916,18 @@ impl<'a> Run<'a> {
     async fn answer(&mut self, response: PromptResponse) -> SwarmRun {
         if let Some(saving) = &self.saving {
             let saved = self.snapshot(Some(response.output()));
-            save_or_warn(
-                &saving.checkpoints,
-                &saving.run_id,
-                &saved,
-                "could not mark the swarm run finished",
-            )
-            .await;
+            if saving
+                .checkpoints
+                .save(&saving.run_id, &saved)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    target: "rig_multiagent::swarm",
+                    kind = "checkpoint",
+                    "could not mark the swarm run finished"
+                );
+            }
         }
         let trail = std::mem::take(&mut self.trail);
         SwarmRun {
