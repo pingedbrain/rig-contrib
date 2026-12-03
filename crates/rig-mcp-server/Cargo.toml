@@ -16,36 +16,36 @@ categories = ["network-programming", "web-programming::http-server"]
 otel = ["dep:rig-otel", "dep:opentelemetry", "dep:tracing-opentelemetry"]
 
 [dependencies]
-axum = "0.8"
-base64 = "0.23"
-futures = "0.3"
+axum = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
 percent-encoding = "2.3"
-opentelemetry = { version = "0.32", optional = true }
-rig-agent = { version = "0.47", default-features = false }
-rig-core = { version = "0.47", default-features = false }
-rig-memory = { version = "0.47", default-features = false }
-rig-otel = { version = "0.47.0", path = "../rig-otel", default-features = false, optional = true }
-rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
-schemars = "1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1.54.1", features = ["sync", "time", "macros", "rt"] }
+opentelemetry = { workspace = true, optional = true }
+rig-agent = { workspace = true }
+rig-core = { workspace = true }
+rig-memory = { workspace = true }
+rig-otel = { workspace = true, optional = true }
+rmcp = { workspace = true, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
 tokio-util = "0.7"
-tracing = "0.1"
-tracing-opentelemetry = { version = "0.33", optional = true }
-uuid = { version = "1.29.3", features = ["v4"] }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-anyhow = "1.0.105"
-tokio = { version = "1.54.1", features = ["full"] }
-rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
-rig-agent = { version = "0.47", default-features = false, features = ["test-utils"] }
-rig-rmcp = "0.47"
-rmcp = { version = "3.12", features = ["client", "transport-streamable-http-client-reqwest"] }
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
-http = "1"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
+anyhow = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+rig-core = { workspace = true, features = ["reqwest", "rustls", "test-utils"] }
+rig-agent = { workspace = true, features = ["test-utils"] }
+rig-rmcp = { workspace = true }
+rmcp = { workspace = true, default-features = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+reqwest = { workspace = true, features = ["json"] }
+http = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

@@ -16,28 +16,28 @@ description = "Serve Rig agents over the AG-UI protocol, so CopilotKit and other
 otel = ["dep:rig-otel"]
 
 [dependencies]
-rig-agent = { version = "0.47", default-features = false }
-rig-core = { version = "0.47", default-features = false }
-rig-otel = { version = "0.47.0", path = "../rig-otel", default-features = false, optional = true }
-axum = "0.8"
-futures = "0.3"
-async-stream = "0.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
-tower-http = { version = "0.6", features = ["limit"] }
-tracing = "0.1"
+rig-agent = { workspace = true }
+rig-core = { workspace = true }
+rig-otel = { workspace = true, optional = true }
+axum = { workspace = true }
+futures = { workspace = true }
+async-stream = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tower-http = { workspace = true, features = ["limit"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
-rig-agent = { version = "0.47", default-features = false, features = ["test-utils"] }
-rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
-anyhow = "1"
-futures = "0.3"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
-tokio = { version = "1", features = ["full"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rig-agent = { workspace = true, features = ["test-utils"] }
+rig-core = { workspace = true, features = ["reqwest", "rustls", "test-utils"] }
+anyhow = { workspace = true }
+futures = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+reqwest = { workspace = true, features = ["json", "stream"] }
+tokio = { workspace = true, features = ["full"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [lints]
 workspace = true

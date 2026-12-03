@@ -29,6 +29,8 @@ Defined in `.github/workflows/ci.yml`. It runs on pushes to `main`, on pull requ
 |---|---|
 | rust | `fmt --check`; Clippy with `-D warnings`, with and without `--all-features`; tests with `--all-features`; docs with warnings as errors |
 | latest | Weekly and manual: `cargo update`, then tests |
+| feature-combinations | Weekly and manual, non-required: `cargo hack check --each-feature --no-dev-deps --workspace` |
+| minimal-versions | Weekly and manual, non-required: `cargo +nightly -Z minimal-versions update`, then `cargo check --workspace --all-features`. A failure here usually means a version floor in `[workspace.dependencies]` is too low; the job pins `lazy_static`, a transitive floor that breaks `sharded-slab` |
 | msrv | `cargo check` on Rust 1.97.1 |
 | deny | cargo-deny, advisories and licenses (`deny.toml`) |
 | semver | cargo-semver-checks against crates.io, on pull requests |
@@ -85,7 +87,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for code conventions. The workspace Clipp
 
 ## Releases
 
-The maintainer releases by hand. A release PR (`chore: release 0.47.N`) bumps `[workspace.package] version` and turns each `## Unreleased` into `## 0.47.N (date)`. A crate with no changes gets "No changes; released with the other crates." After the merge, `cargo publish --workspace` publishes in dependency order, and the tag `v0.47.N` is pushed. No CI job publishes. Releases ship only when user-visible changes have merged.
+The maintainer releases by hand. A release PR (`chore: release 0.47.N`) bumps `[workspace.package] version`, bumps the `version` of the nine internal crates in `[workspace.dependencies]` to the same number (`ci/check-versions.sh` fails the `package` job when they differ), and turns each `## Unreleased` into `## 0.47.N (date)`. A crate with no changes gets "No changes; released with the other crates." After the merge, `cargo publish --workspace` publishes in dependency order, and the tag `v0.47.N` is pushed. No CI job publishes. Releases ship only when user-visible changes have merged.
 
 ## Who decides
 

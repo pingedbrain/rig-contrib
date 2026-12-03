@@ -13,22 +13,22 @@ description = "Web fetch and search tools for Rig agents, with an SSRF guard tha
 [dependencies]
 dom_smoothie = "0.20"
 htmd = "0.7"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "gzip", "brotli", "deflate", "json", "query"] }
-rig-core = { version = "0.47", default-features = false }
-schemars = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1.54.1", features = ["net", "time", "rt"] }
-tracing = "0.1"
-url = "2"
-futures = "0.3"
+reqwest = { workspace = true, features = ["rustls", "stream", "gzip", "brotli", "deflate", "json", "query"] }
+rig-core = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "rt"] }
+tracing = { workspace = true }
+url = { workspace = true }
+futures = { workspace = true }
 
 [dev-dependencies]
-axum = "0.8"
-rig-agent = { version = "0.47", default-features = false, features = ["test-utils"] }
-rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
-tokio = { version = "1.54.1", features = ["full"] }
+axum = { workspace = true }
+rig-agent = { workspace = true, features = ["test-utils"] }
+rig-core = { workspace = true, features = ["reqwest", "rustls", "test-utils"] }
+tokio = { workspace = true, features = ["full"] }
 
 [lints]
 workspace = true
