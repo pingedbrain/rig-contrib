@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Internal: split the trial runner into steps and share the timeout mapping; no API or behaviour change.
+
 ## 0.47.13 (2026-12-03)
 
 - No changes; released with the other crates.

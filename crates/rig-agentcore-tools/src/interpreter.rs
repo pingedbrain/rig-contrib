@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use aws_config::SdkConfig;
 use aws_sdk_bedrockagentcore::Client;
-use aws_sdk_bedrockagentcore::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_bedrockagentcore::types::{
     CodeInterpreterResult, CodeInterpreterStreamOutput, ProgrammingLanguage, ToolArguments,
     ToolName,
@@ -17,6 +16,7 @@ use tracing::Instrument;
 
 use crate::error::{BoxError, Error, text_error};
 use crate::output::{ExecutionOutput, from_results};
+use crate::session::{self, SessionRecord, is_session_gone};
 
 /// The system interpreter that AgentCore provides in every account and region.
 pub const DEFAULT_IDENTIFIER: &str = "aws.codeinterpreter.v1";
@@ -85,17 +85,19 @@ struct Active {
     session_id: String,
 }
 
+impl SessionRecord for Active {
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let Some(active) = self.active.get_mut().take() else {
             return;
         };
-        // Best effort: without a runtime, the session timeout ends it.
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let client = self.client.clone();
-        handle.spawn(async move {
+        session::spawn_stop(async move {
             let stopped = client
                 .stop_code_interpreter_session()
                 .code_interpreter_identifier(active.identifier)
@@ -219,12 +221,7 @@ impl CodeInterpreter {
     /// The id of the running session, or `None` before the first call and after
     /// the session has ended. Waits for a call in progress to finish.
     pub async fn session_id(&self) -> Option<String> {
-        self.session
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .map(|active| active.session_id.clone())
+        session::current_session_id(&self.session.active).await
     }
 
     /// Runs `code` in the session. Starts the session if needed.
@@ -281,31 +278,21 @@ impl CodeInterpreter {
     /// call in progress delays `close`: see [`execution_timeout`](Self::execution_timeout).
     pub async fn close(&self) -> Result<(), Error> {
         let mut slot = self.session.active.lock().await;
-        let Some(active) = slot.take() else {
-            return Ok(());
-        };
-        let call = self
-            .session
-            .client
-            .stop_code_interpreter_session()
-            .code_interpreter_identifier(&active.identifier)
-            .session_id(&active.session_id)
-            .send();
-        let stopped = match tokio::time::timeout(self.aws_call_timeout, call).await {
-            Ok(stopped) => stopped,
-            Err(_) => {
-                *slot = Some(active);
-                return Err(Error::Stop(text_error("stopping the session timed out")));
-            }
-        };
-        match stopped {
-            Ok(_) => Ok(()),
-            Err(error) if is_session_gone(&error) => Ok(()),
-            Err(error) => {
-                *slot = Some(active);
-                Err(Error::Stop(boxed(error)))
-            }
-        }
+        session::stop_slot(
+            &mut *slot,
+            self.aws_call_timeout,
+            |active| {
+                self.session
+                    .client
+                    .stop_code_interpreter_session()
+                    .code_interpreter_identifier(&active.identifier)
+                    .session_id(&active.session_id)
+                    .send()
+            },
+            || Error::Stop(text_error("stopping the session timed out")),
+            |error| Error::Stop(boxed(error)),
+        )
+        .await
     }
 
     async fn run(
@@ -448,30 +435,6 @@ fn session_seconds(timeout: Duration) -> Result<i32, Error> {
         return Err(Error::Timeout(seconds));
     }
     i32::try_from(seconds).map_err(|_| Error::Timeout(seconds))
-}
-
-/// Whether AWS says the session is gone. Three answers mean that: a missing
-/// resource; a validation error saying the session "is not active", which is
-/// what AWS returns for a session that timed out (seen on 2026-12-01 in
-/// us-east-1); and a conflict saying the session is "already terminated", which
-/// AWS returns when a stop arrives after the session ended (seen on 2026-12-01).
-pub(crate) fn is_session_gone<E, R>(error: &SdkError<E, R>) -> bool
-where
-    E: ProvideErrorMetadata,
-{
-    let Some(service) = error.as_service_error() else {
-        return false;
-    };
-    match service.code() {
-        Some("ResourceNotFoundException") => true,
-        Some("ValidationException") => service
-            .message()
-            .is_some_and(|message| message.contains("is not active")),
-        Some("ConflictException") => service
-            .message()
-            .is_some_and(|message| message.contains("already terminated")),
-        _ => false,
-    }
 }
 
 fn boxed<E>(error: E) -> BoxError

@@ -30,8 +30,9 @@ use url::{Host, Url};
 
 use crate::cdp::Cdp;
 use crate::error::{BoxError, BrowserError, text_error};
-use crate::interpreter::{MAX_SESSION_TIMEOUT_SECONDS, is_session_gone};
+use crate::interpreter::MAX_SESSION_TIMEOUT_SECONDS;
 use crate::json::field;
+use crate::session::{self, SessionRecord, is_session_gone};
 use crate::snapshot::{parse_ref, render};
 use crate::url_policy::UrlPolicy;
 
@@ -140,6 +141,12 @@ struct Active {
     refs: HashSet<i64>,
 }
 
+impl SessionRecord for Active {
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(active) = self.active.get_mut().take() {
@@ -150,10 +157,7 @@ impl Drop for Session {
 
 /// Stops a session on a spawned task. Without a runtime, the session timeout ends it.
 fn stop_detached(client: Client, identifier: String, session_id: String) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    handle.spawn(async move {
+    session::spawn_stop(async move {
         let stopped = client
             .stop_browser_session()
             .browser_identifier(identifier)
@@ -377,12 +381,7 @@ impl Browser {
     /// The id of the running session, or `None` before the first action and
     /// after the session has ended. Waits for an action in progress to finish.
     pub async fn session_id(&self) -> Option<String> {
-        self.session
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .map(|active| active.session_id.clone())
+        session::current_session_id(&self.session.active).await
     }
 
     /// Opens `url` in the session and returns the page state. Only http and
@@ -468,33 +467,21 @@ impl Browser {
     /// gone counts as stopped.
     pub async fn close(&self) -> Result<(), BrowserError> {
         let mut slot = self.session.active.lock().await;
-        let Some(active) = slot.take() else {
-            return Ok(());
-        };
-        let call = self
-            .session
-            .client
-            .stop_browser_session()
-            .browser_identifier(&active.identifier)
-            .session_id(&active.session_id)
-            .send();
-        let stopped = match tokio::time::timeout(self.aws_call_timeout, call).await {
-            Ok(stopped) => stopped,
-            Err(_) => {
-                *slot = Some(active);
-                return Err(BrowserError::Stop(text_error(
-                    "stopping the session timed out",
-                )));
-            }
-        };
-        match stopped {
-            Ok(_) => Ok(()),
-            Err(error) if is_session_gone(&error) => Ok(()),
-            Err(error) => {
-                *slot = Some(active);
-                Err(BrowserError::Stop(boxed(error)))
-            }
-        }
+        session::stop_slot(
+            &mut *slot,
+            self.aws_call_timeout,
+            |active| {
+                self.session
+                    .client
+                    .stop_browser_session()
+                    .browser_identifier(&active.identifier)
+                    .session_id(&active.session_id)
+                    .send()
+            },
+            || BrowserError::Stop(text_error("stopping the session timed out")),
+            |error| BrowserError::Stop(boxed(error)),
+        )
+        .await
     }
 
     fn policy(&self) -> UrlPolicy {

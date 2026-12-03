@@ -34,6 +34,7 @@ mod error;
 mod interpreter;
 mod json;
 mod output;
+mod session;
 mod snapshot;
 mod tool;
 mod url_policy;
