@@ -1,0 +1,34 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      # Rig minor releases are upgraded by hand (see issue #98).
+      - dependency-name: "rig-core"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "rig-agent"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "rig-rmcp"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # OpenTelemetry crates must match the versions Rig and users' tracing stacks use; a 0.x
+      # minor here is breaking for rig-otel's public API, so it moves with a Rig minor (#98).
+      - dependency-name: "opentelemetry*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "tracing-opentelemetry"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Kept on the version axum and rig-core resolve, to avoid two tungstenite stacks.
+      - dependency-name: "tokio-tungstenite"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
