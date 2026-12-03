@@ -15,4 +15,4 @@
 - [ ] New public items are documented. New defaults have a `DEFAULT_*` constant. New public error enums are `#[non_exhaustive]`.
 - [ ] Nothing new can print a secret (`Debug`, logs, spans, or error text sent to a model or caller).
 - [ ] Tests use the crate's one integration binary. Live tests are `#[ignore]` and gated by an environment variable.
-- [ ] A new keyless example is added to `ci/examples.sh`.
+- [ ] A new keyless example is added to `ci/examples/<crate>.sh`.
