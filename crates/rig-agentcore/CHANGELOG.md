@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Internal: split lib.rs into modules; no API or behaviour change.
+
 ## 0.47.13 (2026-12-03)
 
 - Internal: the run span continues the caller's trace through rig-otel's shared helper, and the session header name comes from rig-otel. Nothing user-visible changes.
