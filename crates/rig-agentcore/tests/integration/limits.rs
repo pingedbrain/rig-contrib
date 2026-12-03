@@ -281,18 +281,27 @@ async fn an_sse_client_that_disconnects_mid_run_still_finishes_and_frees_its_slo
     // With nobody reading, the run still goes on and finishes, which frees its
     // slot. A new invocation is refused until then, so retry it until it runs.
     gate.notify_one();
-    // The scripted model serves streamed turns only, so the next invocation streams too.
+    // The scripted model serves streamed turns only, so the next invocation
+    // streams too. While the slot is held the answer is 429; any other status
+    // is a failure. The pause only spaces the retries.
     let fresh = timeout(WAIT, async {
         loop {
             let response = invoke(&url, "s", "next", true).await;
-            if response.status() == reqwest::StatusCode::OK {
-                return response.text().await.unwrap();
+            match response.status() {
+                reqwest::StatusCode::OK => return response.text().await.unwrap(),
+                reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("unexpected status {other} while waiting for the slot"),
             }
         }
     })
     .await
     .expect("the abandoned run released its slot");
     assert!(fresh.contains(r#""response":"fresh""#), "{fresh}");
+    // Request 2 is the new invocation's first request. Its history is the
+    // abandoned run's saved turn, so "after the gate" in it shows the run
+    // finished and saved its answer.
     assert!(
         sent(&model, 2).contains("after the gate"),
         "the abandoned run finished and saved its answer"

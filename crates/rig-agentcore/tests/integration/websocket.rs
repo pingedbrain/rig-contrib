@@ -10,7 +10,7 @@ use axum::http::{HeaderValue, StatusCode};
 use futures::{SinkExt, StreamExt};
 use rig_agent::AgentBuilder;
 use rig_agent::agent::{AgentHook, HookContext, ObservationAction, TextDelta};
-use rig_agentcore::{AgentCoreApp, SESSION_HEADER};
+use rig_agentcore::{AgentCoreApp, DEFAULT_EVENT_BUFFER, SESSION_HEADER};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 use serde_json::{Value, json};
@@ -577,8 +577,23 @@ impl AgentHook for Pulled {
 const SLOW_DELTAS: usize = 8192;
 const SLOW_DELTA_BYTES: usize = 4096;
 
-/// How long the test holds the socket unread while the model streams.
-const SLOW_READER_HOLD: Duration = Duration::from_secs(2);
+/// How long the count of pulled deltas must stay still before the run counts
+/// as stopped.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// Waits until `count` has not moved for `SETTLE`, and returns it. The poll
+/// interval is `SETTLE` itself; callers bound the whole wait with a timeout.
+async fn settled(count: &AtomicUsize) -> usize {
+    let mut last = count.load(Ordering::SeqCst);
+    loop {
+        tokio::time::sleep(SETTLE).await;
+        let now = count.load(Ordering::SeqCst);
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+}
 
 #[tokio::test]
 async fn a_slow_reader_pauses_the_run_and_loses_no_deltas() {
@@ -600,32 +615,30 @@ async fn a_slow_reader_pauses_the_run_and_loses_no_deltas() {
             reached: Arc::clone(&reached),
         })
         .build();
-    let address = serve(AgentCoreApp::new(agent)).await;
+    let app = AgentCoreApp::new(agent).event_buffer(DEFAULT_EVENT_BUFFER);
+    let address = serve(app).await;
     let mut socket = connect(address, None).await;
     send(&mut socket, json!({"prompt": "long"}).to_string()).await;
 
-    // The socket is not read. Without a bound the run would pull every delta
-    // at once; with one it waits for the reader, so the last delta is never
-    // pulled inside the hold.
-    let finished = timeout(SLOW_READER_HOLD, reached.notified()).await;
-    let pulled = count.load(Ordering::SeqCst);
+    // The socket is not read. The run pulls deltas until the queue and the
+    // kernel buffers are full, then waits; the count settles well short of all.
+    let pulled = timeout(RUN_LIMIT, settled(&count))
+        .await
+        .expect("the run stopped pulling deltas");
+    // The queue holds DEFAULT_EVENT_BUFFER events. The rest is what the kernel
+    // buffers for the socket, which varies by machine; the slack covers that.
     assert!(
-        finished.is_err() && pulled < SLOW_DELTAS,
+        pulled <= DEFAULT_EVENT_BUFFER + 1024,
         "the run pulled {pulled} of {SLOW_DELTAS} deltas while the client was not reading"
     );
 
-    // Reading resumes the run, and every delta arrives, in order.
+    // Reading resumes the run. Every delta arrives, in order, on agent_text frames.
     let frames = timeout(RUN_LIMIT, frames_until_end(&mut socket))
         .await
         .expect("the run ends once the client reads");
-    // The whole answer is larger than one frame, so its final frame is the
-    // frame-limit error; the text came through the agent_text frames before it.
-    assert_eq!(
-        frames.last().and_then(|frame| frame.get("message_type")),
-        Some(&json!("error"))
-    );
     let text: String = frames
         .iter()
+        .filter(|frame| frame.get("message_type") == Some(&json!("agent_text")))
         .filter_map(|frame| frame.get("text").and_then(Value::as_str))
         .collect();
     assert!(
@@ -633,4 +646,107 @@ async fn a_slow_reader_pauses_the_run_and_loses_no_deltas() {
         "a delta was lost or reordered: got {} bytes",
         text.len()
     );
+}
+
+#[tokio::test]
+async fn an_event_buffer_of_zero_or_one_delivers_every_delta_in_order() {
+    for capacity in [0_usize, 1] {
+        let deltas: Vec<String> = (0..50).map(|index| format!("{index},")).collect();
+        let mut turn: Vec<MockStreamEvent> = deltas
+            .iter()
+            .map(|delta| MockStreamEvent::text(delta.clone()))
+            .collect();
+        turn.push(MockStreamEvent::final_response_with_default_usage());
+        let model = MockCompletionModel::from_stream_turns([turn]);
+        let app = AgentCoreApp::new(AgentBuilder::new(model).build()).event_buffer(capacity);
+        let address = serve(app).await;
+        let mut socket = connect(address, None).await;
+        send(&mut socket, json!({"prompt": "count"}).to_string()).await;
+
+        let frames = timeout(RUN_LIMIT, frames_until_end(&mut socket))
+            .await
+            .expect("the run ends");
+        let text: String = frames
+            .iter()
+            .filter_map(|frame| frame.get("text").and_then(Value::as_str))
+            .collect();
+        assert!(text == deltas.concat(), "capacity {capacity}: {text:?}");
+        assert_eq!(
+            frames.last().and_then(|frame| frame.get("response")),
+            Some(&json!(deltas.concat())),
+            "capacity {capacity}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_reader_past_the_send_timeout_ends_its_run_and_frees_its_slot() {
+    let deltas: Vec<String> = (0..SLOW_DELTAS)
+        .map(|index| format!("{index:06}:{}", "x".repeat(SLOW_DELTA_BYTES)))
+        .collect();
+    let mut turn: Vec<MockStreamEvent> = deltas
+        .iter()
+        .map(|delta| MockStreamEvent::text(delta.clone()))
+        .collect();
+    turn.push(MockStreamEvent::final_response_with_default_usage());
+    let model = MockCompletionModel::from_stream_turns([
+        turn,
+        vec![
+            MockStreamEvent::text("fresh"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let count = Arc::new(AtomicUsize::new(0));
+    let agent = AgentBuilder::new(model)
+        .add_hook(Pulled {
+            count: Arc::clone(&count),
+            at: usize::MAX,
+            reached: Arc::new(Notify::new()),
+        })
+        .build();
+    let app = AgentCoreApp::new(agent)
+        .event_buffer(1)
+        .send_timeout(Duration::from_millis(100))
+        .max_concurrent_tasks(1);
+    let address = serve(app).await;
+    let mut socket = connect(address, None).await;
+    send(&mut socket, json!({"prompt": "long"}).to_string()).await;
+
+    // The client never reads. The run stalls on a full queue, then stops after
+    // the send timeout: its pulls stop, and /ping goes back to Healthy.
+    timeout(RUN_LIMIT, settled(&count))
+        .await
+        .expect("the run stopped pulling deltas");
+    let url = format!("http://{address}/ping");
+    timeout(RUN_LIMIT, async {
+        loop {
+            let body: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+            if body.get("status") == Some(&json!("Healthy")) {
+                return;
+            }
+            tokio::time::sleep(SETTLE).await;
+        }
+    })
+    .await
+    .expect("the stalled run ended");
+
+    // Its slot is free: a streamed invocation runs.
+    let fresh = timeout(RUN_LIMIT, async {
+        loop {
+            let response = reqwest::Client::new()
+                .post(format!("http://{address}/invocations"))
+                .header("accept", "text/event-stream")
+                .json(&json!({"prompt": "next"}))
+                .send()
+                .await
+                .unwrap();
+            if response.status() == reqwest::StatusCode::OK {
+                return response.text().await.unwrap();
+            }
+            tokio::time::sleep(SETTLE).await;
+        }
+    })
+    .await
+    .expect("the slot was freed");
+    assert!(fresh.contains(r#""response":"fresh""#), "{fresh}");
 }
