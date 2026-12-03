@@ -2,6 +2,7 @@
 //! concurrent tasks, run duration and request size.
 #![cfg(not(target_family = "wasm"))]
 
+use rig_contrib_testkit::server::serve_with_url;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,11 +55,7 @@ fn hanging_agent(runs: usize) -> (Agent, MockCompletionModel) {
 }
 
 async fn serve(server: impl FnOnce(String) -> A2aServer) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let app = server(url.clone()).into_router();
-    tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
-    Ok(url)
+    serve_with_url(|url| server(url.to_owned()).into_router()).await
 }
 
 #[tokio::test]

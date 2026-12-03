@@ -37,6 +37,8 @@ tracing-opentelemetry = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+# Unpublished. Path-only, so cargo publish strips it from the packaged manifest.
+rig-contrib-testkit = { path = "../rig-contrib-testkit" }
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 rig-core = { workspace = true, features = ["reqwest", "rustls", "test-utils"] }

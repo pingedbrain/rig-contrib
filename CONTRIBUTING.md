@@ -58,6 +58,7 @@ Items marked **CI** are enforced by a job above. The others are review rules.
 - Integration tests use one binary per crate: `tests/integration/main.rs`, plus one module per topic. A second binary needs a reason in its first line (see `crates/rig-ag-ui/tests/otel.rs`). CI does not check the layout.
 - Use `rig_core::test_utils::MockCompletionModel` for model calls. Tests need no keys.
 - New live tests are `#[ignore = "live <service>: set <VAR>"]`. Each one checks its variable at the start, prints a `skipped:` line and returns when it is unset (see `crates/rig-agentcore-tools/tests/integration/live.rs`). Run them with `-- --ignored`. CI never runs them. The rig-evals AgentCore live test predates this rule. It is being aligned in the rig-evals Wave 1 PR.
+- Shared test helpers (loopback servers, scripted mock models, guard assertions) live in `crates/rig-contrib-testkit`. Add to it when a second crate needs the same helper, and depend on it as a path-only dev-dependency.
 - Bind test servers to port 0. Do not sleep to wait for a server or another task. Wait on a signal, or poll with a deadline.
 
 ## Examples
