@@ -3,7 +3,7 @@ members = ["crates/*", "examples/full-stack"]
 resolver = "3"
 
 [workspace.package]
-version = "0.47.13"
+version = "0.47.14"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT"
@@ -55,10 +55,10 @@ tracing-subscriber = "0.3"
 url = "2"
 uuid = "1.29.3"
 rig-a2a = { path = "crates/rig-a2a", version = "0.47.13" }
-rig-evals = { path = "crates/rig-evals", version = "0.47.13" }
-rig-mcp-server = { path = "crates/rig-mcp-server", version = "0.47.13" }
-rig-multiagent = { path = "crates/rig-multiagent", version = "0.47.13" }
-rig-otel = { path = "crates/rig-otel", version = "0.47.13", default-features = false }
+rig-evals = { path = "crates/rig-evals", version = "0.47.14" }
+rig-mcp-server = { path = "crates/rig-mcp-server", version = "0.47.14" }
+rig-multiagent = { path = "crates/rig-multiagent", version = "0.47.14" }
+rig-otel = { path = "crates/rig-otel", version = "0.47.14", default-features = false }
 
 # Rig's own workspace lints (0xPlaygrounds/rig, Cargo.toml), so a crate here
 # could move into Rig's repository as it is.

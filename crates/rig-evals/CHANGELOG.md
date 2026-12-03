@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.47.14 (2026-12-03)
 
 - Internal: split the trial runner into steps and share the timeout mapping; no API or behaviour change.
 

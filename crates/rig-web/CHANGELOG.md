@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-web 0.47.x works with Rig 0.47.
 
+## 0.47.14 (2026-12-03)
+
+- No changes; released with the other crates.
+
 ## 0.47.13 (2026-12-03)
 
 - No changes; released with the other crates.

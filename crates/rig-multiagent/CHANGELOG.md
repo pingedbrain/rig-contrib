@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-multiagent 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.14 (2026-12-03)
 
 - Internal: run_task split into steps; shared Graph/Swarm plumbing; no API or behaviour change.
 
