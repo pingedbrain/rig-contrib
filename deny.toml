@@ -8,6 +8,21 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "transitive via a2a-lf; its public types use chrono" },
 ]
 
+[bans]
+# Duplicate versions are common in this dependency tree: warn, do not fail.
+multiple-versions = "warn"
+# A wildcard ("*") version requirement makes the build unreproducible.
+wildcards = "deny"
+# Path dependencies inside this workspace (examples/full-stack) carry no version; they are not registry wildcards.
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io. Unknown registries and git sources are rejected.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
 [licenses]
 version = 2
 confidence-threshold = 0.9
