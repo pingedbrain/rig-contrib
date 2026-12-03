@@ -312,15 +312,17 @@ fn run(
         );
         #[cfg(feature = "otel")]
         crate::otel::continue_trace(&span, &ctx.service_params, &ids.context);
-        let admitted = match admit(&executor, &ids, &span, ctx.message, ctx.stored_task) {
-            Ok(admitted) => admitted,
-            Err(event) => {
-                yield Ok(event);
-                return;
-            }
-        };
         // Held until the run ends, however it ends (an abort drops it too).
-        let Admitted { prompt, history, slot: _slot } = admitted;
+        // It must stay a named binding: `_` would drop the permit at once and
+        // free the concurrency slot.
+        let Admitted { prompt, history, slot: _slot } =
+            match admit(&executor, &ids, &span, ctx.message, ctx.stored_task) {
+                Ok(admitted) => admitted,
+                Err(event) => {
+                    yield Ok(event);
+                    return;
+                }
+            };
         yield Ok(StreamResponse::Task(ids.task(TaskState::Working, None, history)));
 
         let prior = match load_prior(&executor, &ids, &span).await {
@@ -348,9 +350,8 @@ fn run(
                     let mut data = Part::text("");
                     data.content = a2a::PartContent::Data(value);
                     data.media_type = Some("application/json".to_owned());
-                    for event in completed(&ids, &span, vec![data]) {
-                        yield Ok(event);
-                    }
+                    yield Ok(completed(&ids, &span, vec![data]));
+                    yield Ok(ids.status(TaskState::Completed, None));
                 }
             }
             return;
@@ -383,9 +384,8 @@ fn run(
                     save_turn(&executor, &ids.context, &span, response.messages.clone()).await;
                     // The final answer replaces the streamed text, which can
                     // include retried turns and text written before tool calls.
-                    for event in completed(&ids, &span, answer_parts(&response.output(), &response.content)) {
-                        yield Ok(event);
-                    }
+                    yield Ok(completed(&ids, &span, answer_parts(&response.output(), &response.content)));
+                    yield Ok(ids.status(TaskState::Completed, None));
                     return;
                 }
                 Ok(_) => {}
@@ -488,14 +488,11 @@ async fn save_turn(
     }
 }
 
-/// The events that end a task with a reply: the artifact that carries it,
-/// then the completed status.
-fn completed(ids: &Ids, span: &tracing::Span, parts: Vec<Part>) -> [StreamResponse; 2] {
+/// The artifact that carries a task's reply. Records the completed state;
+/// the caller yields the completed status after it.
+fn completed(ids: &Ids, span: &tracing::Span, parts: Vec<Part>) -> StreamResponse {
     span.record("a2a.state", "completed");
-    [
-        ids.artifact(parts, false, true),
-        ids.status(TaskState::Completed, None),
-    ]
+    ids.artifact(parts, false, true)
 }
 
 /// The event that ends a task as failed, with `text` for the caller.
