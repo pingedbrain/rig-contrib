@@ -625,10 +625,10 @@ async fn a_slow_reader_pauses_the_run_and_loses_no_deltas() {
     let pulled = timeout(RUN_LIMIT, settled(&count))
         .await
         .expect("the run stopped pulling deltas");
-    // The queue holds DEFAULT_EVENT_BUFFER events. The rest is what the kernel
-    // buffers for the socket, which varies by machine; the slack covers that.
+    // The kernel socket buffers absorb a machine-dependent share of the reply,
+    // so the bound is half the reply; an unbounded run pulls all of it.
     assert!(
-        pulled <= DEFAULT_EVENT_BUFFER + 1024,
+        pulled < SLOW_DELTAS / 2,
         "the run pulled {pulled} of {SLOW_DELTAS} deltas while the client was not reading"
     );
 
