@@ -32,6 +32,9 @@ use crate::parts::user_message;
 /// The id of the text artifact each task's reply streams into.
 const RESPONSE_ARTIFACT: &str = "response";
 
+/// The reason a run gives when it stops for taking too long.
+const TIMED_OUT: &str = "The agent run took longer than allowed.";
+
 /// How many tasks run at once by default; more are rejected as busy.
 pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 32;
 /// How long one run may take by default before it is stopped.
@@ -309,56 +312,23 @@ fn run(
         );
         #[cfg(feature = "otel")]
         crate::otel::continue_trace(&span, &ctx.service_params, &ids.context);
-        let end = |state: &'static str| {
-            span.record("a2a.state", state);
-        };
-        let Some(message) = ctx.message else {
-            end("failed");
-            yield Ok(ids.status(TaskState::Failed, Some(ids.agent_message("No message to answer."))));
-            return;
-        };
-        let mut history = ctx
-            .stored_task
-            .and_then(|task| task.history)
-            .unwrap_or_default();
-        if history.last().map(|last| &last.message_id) != Some(&message.message_id) {
-            history.push(message.clone());
-        }
-        if !valid_context_id(&ids.context) {
-            let reason = ids.agent_message(
-                "contextId must be 1 to 128 ASCII letters, digits, `-` or `_`.",
-            );
-            end("rejected");
-            yield Ok(StreamResponse::Task(ids.task(TaskState::Rejected, Some(reason), history)));
-            return;
-        }
-        let prompt = match user_message(&message) {
-            Ok(prompt) => prompt,
-            Err(unsupported) => {
-                let reason = ids.agent_message(unsupported.to_string());
-                end("rejected");
-                yield Ok(StreamResponse::Task(ids.task(TaskState::Rejected, Some(reason), history)));
-                return;
-            }
-        };
         // Held until the run ends, however it ends (an abort drops it too).
-        let Ok(_slot) = Arc::clone(&executor.slots).try_acquire_owned() else {
-            let reason = ids.agent_message("The agent is busy; try again shortly.");
-            end("rejected_busy");
-            yield Ok(StreamResponse::Task(ids.task(TaskState::Rejected, Some(reason), history)));
-            return;
-        };
+        // It must stay a named binding: `_` would drop the permit at once and
+        // free the concurrency slot.
+        let Admitted { prompt, history, slot: _slot } =
+            match admit(&executor, &ids, &span, ctx.message, ctx.stored_task) {
+                Ok(admitted) => admitted,
+                Err(event) => {
+                    yield Ok(event);
+                    return;
+                }
+            };
         yield Ok(StreamResponse::Task(ids.task(TaskState::Working, None, history)));
 
-        let prior = match executor.history.load(&ids.context).await {
-            Ok(messages) => view(&messages, executor.window.as_ref())
-                .iter()
-                .map(|message| (**message).clone())
-                .collect::<Vec<_>>(),
-            Err(_) => {
-                tracing::warn!(parent: &span, kind = "store_error", "could not load the conversation");
-                end("failed");
-                yield Ok(ids.status(TaskState::Failed, Some(ids.agent_message("The conversation could not be loaded."))));
+        let prior = match load_prior(&executor, &ids, &span).await {
+            Ok(prior) => prior,
+            Err(event) => {
+                yield Ok(event);
                 return;
             }
         };
@@ -370,27 +340,23 @@ fn run(
             );
             match tokio::time::timeout_at(deadline, answer).await {
                 Err(_) => {
-                    end("failed_timeout");
-                    yield Ok(ids.status(TaskState::Failed, Some(ids.agent_message("The agent run took longer than allowed."))));
+                    yield Ok(failed(&ids, &span, "failed_timeout", TIMED_OUT));
                 }
                 Ok(Err(reason)) => {
-                    end("failed");
-                    yield Ok(ids.status(TaskState::Failed, Some(ids.agent_message(reason))));
+                    yield Ok(failed(&ids, &span, "failed", reason));
                 }
                 Ok(Ok((value, messages))) => {
-                    if executor.history.append(&ids.context, messages).await.is_err() {
-                        tracing::warn!(parent: &span, kind = "store_error", "could not save the conversation");
-                    }
+                    save_turn(&executor, &ids.context, &span, messages).await;
                     let mut data = Part::text("");
                     data.content = a2a::PartContent::Data(value);
                     data.media_type = Some("application/json".to_owned());
-                    end("completed");
-                    yield Ok(ids.artifact(vec![data], false, true));
+                    yield Ok(completed(&ids, &span, vec![data]));
                     yield Ok(ids.status(TaskState::Completed, None));
                 }
             }
             return;
         }
+
         let mut stream = span.in_scope(|| executor.agent.prompt(prompt).history(prior).stream());
         let mut streamed = false;
         loop {
@@ -402,8 +368,7 @@ fn run(
                 Ok(None) => break,
                 Err(_) => {
                     tracing::warn!(parent: &span, max = ?executor.max_run, "A2A run took too long");
-                    end("failed_timeout");
-                    yield Ok(ids.status(TaskState::Failed, Some(ids.agent_message("The agent run took longer than allowed."))));
+                    yield Ok(failed(&ids, &span, "failed_timeout", TIMED_OUT));
                     return;
                 }
             };
@@ -416,30 +381,141 @@ fn run(
                     streamed = true;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    // The answer stands even if the history cannot be saved;
-                    // the next turn then starts without this one.
-                    if executor.history.append(&ids.context, response.messages.clone()).await.is_err() {
-                        tracing::warn!(parent: &span, kind = "store_error", "could not save the conversation");
-                    }
+                    save_turn(&executor, &ids.context, &span, response.messages.clone()).await;
                     // The final answer replaces the streamed text, which can
                     // include retried turns and text written before tool calls.
-                    end("completed");
-                    yield Ok(ids.artifact(answer_parts(&response.output(), &response.content), false, true));
+                    yield Ok(completed(&ids, &span, answer_parts(&response.output(), &response.content)));
                     yield Ok(ids.status(TaskState::Completed, None));
                     return;
                 }
                 Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(parent: &span, kind = "run_failed", reason = status_message(&error), "A2A task failed");
-                    end("failed");
-                    yield Ok(ids.status(TaskState::Failed, Some(ids.agent_message(failure_message(&error).into_owned()))));
+                    yield Ok(failed(&ids, &span, "failed", failure_message(&error).into_owned()));
                     return;
                 }
             }
         }
-        end("failed");
-        yield Ok(ids.status(TaskState::Failed, Some(ids.agent_message("The agent run ended without an answer."))));
+        yield Ok(failed(&ids, &span, "failed", "The agent run ended without an answer."));
     }
+}
+
+/// A request that may call the model: its prompt, the history it was
+/// accepted with, and the concurrency slot, held until the run ends.
+struct Admitted {
+    prompt: rig_core::message::Message,
+    history: Vec<Message>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Checks a request before any model call. Returns what the run needs, or
+/// the one event that ends the task.
+fn admit(
+    executor: &A2aExecutor,
+    ids: &Ids,
+    span: &tracing::Span,
+    message: Option<Message>,
+    stored: Option<Task>,
+) -> Result<Admitted, StreamResponse> {
+    let Some(message) = message else {
+        return Err(failed(ids, span, "failed", "No message to answer."));
+    };
+    let mut history = stored.and_then(|task| task.history).unwrap_or_default();
+    if history.last().map(|last| &last.message_id) != Some(&message.message_id) {
+        history.push(message.clone());
+    }
+    if !valid_context_id(&ids.context) {
+        let reason = "contextId must be 1 to 128 ASCII letters, digits, `-` or `_`.";
+        return Err(rejected(ids, span, "rejected", reason, history));
+    }
+    let prompt = match user_message(&message) {
+        Ok(prompt) => prompt,
+        Err(unsupported) => {
+            return Err(rejected(
+                ids,
+                span,
+                "rejected",
+                unsupported.to_string(),
+                history,
+            ));
+        }
+    };
+    let Ok(slot) = Arc::clone(&executor.slots).try_acquire_owned() else {
+        let reason = "The agent is busy; try again shortly.";
+        return Err(rejected(ids, span, "rejected_busy", reason, history));
+    };
+    Ok(Admitted {
+        prompt,
+        history,
+        slot,
+    })
+}
+
+/// The conversation so far, as the model sees it. A store that cannot be
+/// read ends the task.
+async fn load_prior(
+    executor: &A2aExecutor,
+    ids: &Ids,
+    span: &tracing::Span,
+) -> Result<Vec<rig_core::message::Message>, StreamResponse> {
+    match executor.history.load(&ids.context).await {
+        Ok(messages) => Ok(view(&messages, executor.window.as_ref())
+            .iter()
+            .map(|message| (**message).clone())
+            .collect::<Vec<_>>()),
+        Err(_) => {
+            tracing::warn!(parent: span, kind = "store_error", "could not load the conversation");
+            Err(failed(
+                ids,
+                span,
+                "failed",
+                "The conversation could not be loaded.",
+            ))
+        }
+    }
+}
+
+/// Saves a finished run's messages to the conversation. The answer stands
+/// even if they cannot be saved; the next turn then starts without this one.
+async fn save_turn(
+    executor: &A2aExecutor,
+    context: &str,
+    span: &tracing::Span,
+    messages: Vec<rig_core::message::Message>,
+) {
+    if executor.history.append(context, messages).await.is_err() {
+        tracing::warn!(parent: span, kind = "store_error", "could not save the conversation");
+    }
+}
+
+/// The artifact that carries a task's reply. Records the completed state;
+/// the caller yields the completed status after it.
+fn completed(ids: &Ids, span: &tracing::Span, parts: Vec<Part>) -> StreamResponse {
+    span.record("a2a.state", "completed");
+    ids.artifact(parts, false, true)
+}
+
+/// The event that ends a task as failed, with `text` for the caller.
+fn failed(
+    ids: &Ids,
+    span: &tracing::Span,
+    state: &'static str,
+    text: impl Into<String>,
+) -> StreamResponse {
+    span.record("a2a.state", state);
+    ids.status(TaskState::Failed, Some(ids.agent_message(text)))
+}
+
+/// The event that ends a task as rejected, with its `history` and `text`.
+fn rejected(
+    ids: &Ids,
+    span: &tracing::Span,
+    state: &'static str,
+    text: impl Into<String>,
+    history: Vec<Message>,
+) -> StreamResponse {
+    span.record("a2a.state", state);
+    StreamResponse::Task(ids.task(TaskState::Rejected, Some(ids.agent_message(text)), history))
 }
 
 /// The task and context one execution reports on.

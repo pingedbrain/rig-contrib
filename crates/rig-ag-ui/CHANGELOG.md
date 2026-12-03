@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-ag-ui 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Internal: run split into steps; no API or behaviour change.
+
 ## 0.47.13 (2026-12-03)
 
 - Internal: the run span continues the caller's trace through rig-otel's shared helper. Nothing user-visible changes.
