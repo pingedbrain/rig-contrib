@@ -8,9 +8,6 @@ use rmcp::model::JsonObject;
 use rmcp::service::RequestContext;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-/// The HTTP header AWS Bedrock AgentCore Runtime names its session with.
-const AGENTCORE_SESSION: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
-
 /// The W3C fields that carry a trace across processes.
 const FIELDS: [&str; 3] = ["traceparent", "tracestate", "baggage"];
 
@@ -47,7 +44,7 @@ impl Incoming {
             }
         }
         let session = http
-            .and_then(|headers| headers.get(AGENTCORE_SESSION))
+            .and_then(|headers| headers.get(rig_otel::AGENTCORE_SESSION_HEADER))
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         Self {

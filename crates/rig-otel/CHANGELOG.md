@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added: `AGENTCORE_SESSION_HEADER`, the header AWS Bedrock AgentCore Runtime names the session in, and `continue_trace(span, headers, fallback_session)`, which makes a span continue the caller's trace in that session, or in the fallback when the header is missing.
+- Added: `TelemetryBuilder::aws_cloudwatch_with(&SdkConfig)` (feature `aws`), which exports to CloudWatch with an AWS config the process already has, so no second config is loaded. `aws_cloudwatch()` is unchanged.
+
 ## 0.47.12 (2026-12-02)
 
 - Log failed exports from the CloudWatch exporters (`aws_cloudwatch()`), as the OTLP exporters already do: a warning naming the signal and endpoint, at most once a minute per exporter.

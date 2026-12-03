@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-ag-ui 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Internal: the run span continues the caller's trace through rig-otel's shared helper. Nothing user-visible changes.
+
 ## 0.47.12 (2026-12-02)
 
 - Fix: each dropped frontend tool is logged once per run, not twice.

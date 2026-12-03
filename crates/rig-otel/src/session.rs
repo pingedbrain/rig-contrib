@@ -7,8 +7,13 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{Span, SpanData, SpanProcessor};
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 
+use crate::extract;
+
 /// The attribute, and baggage entry, a session id travels as.
 pub const SESSION_ID: &str = "session.id";
+
+/// The HTTP header AWS Bedrock AgentCore Runtime passes its session id in.
+pub const AGENTCORE_SESSION_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
 
 /// Make `span` (before anything runs in it) the start of session `id` in
 /// this process: it and every span under it get the `session.id` attribute,
@@ -33,6 +38,27 @@ pub fn set_session(
     entries.push(KeyValue::new(SESSION_ID, id.into()));
     let cx = parent.with_baggage(entries);
     span.set_parent(cx)
+}
+
+/// Make `span` (before anything runs in it) continue the trace the caller
+/// sent in `headers`, in the session AgentCore names in
+/// [`AGENTCORE_SESSION_HEADER`]. When that header is missing, empty or not
+/// ASCII text, the session is `fallback_session`. A missing or invalid
+/// `traceparent` starts a new trace; the session is set either way.
+///
+/// Returns an error, and changes nothing, when no OpenTelemetry layer is
+/// installed.
+pub fn continue_trace(
+    span: &tracing::Span,
+    headers: &http::HeaderMap,
+    fallback_session: &str,
+) -> Result<(), SetParentError> {
+    let session = headers
+        .get(AGENTCORE_SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(fallback_session);
+    set_session(span, session, Some(extract(headers)))
 }
 
 /// The outer span of one agent run, named and tagged the way GenAI backends
@@ -75,3 +101,6 @@ impl SpanProcessor for SessionSpanProcessor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
