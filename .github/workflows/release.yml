@@ -1,0 +1,79 @@
+name: Release
+
+# Publishes the workspace to crates.io and creates the GitHub release when a version tag
+# is pushed. The job does nothing until the repository variable TRUSTED_PUBLISHING is
+# "true", which the maintainer sets after configuring a crates.io trusted publisher for
+# each published crate (see CONTRIBUTING.md, Releases). Until then the manual flow works.
+on:
+  push:
+    tags: ["v*"]
+
+# No write access by default. The release job asks for what it needs.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: publish and release
+    if: vars.TRUSTED_PUBLISHING == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write creates the GitHub release. id-token: write lets the auth action
+      # request a crates.io token through GitHub's OIDC provider.
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install
+
+      - name: Check that the tag is the workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match workspace version v$version" >&2
+            exit 1
+          fi
+
+      - run: ci/check-versions.sh
+
+      - name: Build the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          notes="$RUNNER_TEMP/notes.md"
+          if [ -f "release-notes/$TAG.md" ]; then
+            cp "release-notes/$TAG.md" "$notes"
+          else
+            : > "$notes"
+            for changelog in crates/*/CHANGELOG.md; do
+              crate=$(basename "$(dirname "$changelog")")
+              section=$(awk -v v="$version" '
+                index($0, "## " v " (") == 1 { f = 1; next }
+                /^## / { f = 0 }
+                f' "$changelog")
+              [ -n "$section" ] || { echo "no $version section in $changelog" >&2; exit 1; }
+              printf '### %s\n\n%s\n\n' "$crate" "$section" >> "$notes"
+            done
+          fi
+          cat "$notes"
+
+      - name: Authenticate with crates.io (trusted publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --workspace --exclude full-stack-example --exclude rig-contrib-testkit
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
