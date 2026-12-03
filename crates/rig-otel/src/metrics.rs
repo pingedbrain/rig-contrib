@@ -485,6 +485,171 @@ where
     })
 }
 
+/// One finished GenAI span, as `on_close` reads it.
+struct Finished<'a> {
+    name: &'a str,
+    operation: &'a Operation,
+    elapsed: f64,
+    /// The operation's own attributes: name, provider, model, tool and error
+    /// type. Labels every duration and usage metric.
+    attributes: Vec<KeyValue>,
+    /// The agent label, which the agent, tool and model-request metrics add.
+    labels: Vec<KeyValue>,
+}
+
+impl GenAiMetrics {
+    /// The legacy names: the duration, and the token usage of model calls.
+    fn record_legacy(legacy: &LegacyMetrics, finished: &Finished<'_>) {
+        legacy
+            .duration
+            .record(finished.elapsed, &finished.attributes);
+        // Token usage only from model calls. An `invoke_agent` span that Rig
+        // creates carries the run's totals, which its chat spans already count.
+        if is_model_call(finished.name) {
+            for (kind, count) in [
+                ("input", finished.operation.input_tokens),
+                ("output", finished.operation.output_tokens),
+            ] {
+                if let Some(count) = count {
+                    let mut attributes = finished.attributes.clone();
+                    attributes.push(KeyValue::new("gen_ai.token.type", kind));
+                    legacy.tokens.record(count, &attributes);
+                }
+            }
+        }
+    }
+
+    /// The current names: the duration and the token histograms of the
+    /// operation.
+    fn record_latest(latest: &LatestMetrics, finished: &Finished<'_>) {
+        if let Some(duration) = latest.duration_for(finished.name) {
+            duration.record(finished.elapsed, &finished.attributes);
+        }
+        // The semconv asks for a 0 when the provider reported no usage,
+        // failed operations included.
+        let (input, output) = latest.tokens_for(finished.name);
+        for (histogram, count) in [
+            (input, finished.operation.input_tokens),
+            (output, finished.operation.output_tokens),
+        ] {
+            if let Some(histogram) = histogram {
+                histogram.record(count.unwrap_or(0), &finished.attributes);
+            }
+        }
+        Self::record_latest_usage(latest, finished);
+    }
+
+    /// The current usage counters: positive contributions only.
+    fn record_latest_usage(latest: &LatestMetrics, finished: &Finished<'_>) {
+        let operation = finished.operation;
+        // Rig does not know the modality of the tokens, so it reports
+        // `unknown`. Cache counters are subsets of the input count and
+        // reasoning of the output count; none is added to them. Reasoning has
+        // no modality.
+        if matches!(
+            finished.name,
+            "chat" | "text_completion" | "generate_content"
+        ) {
+            let mut usage = finished.attributes.clone();
+            usage.push(KeyValue::new("gen_ai.token.modality", "unknown"));
+            for (counter, count) in [
+                (&latest.usage_input_tokens, operation.input_tokens),
+                (&latest.usage_output_tokens, operation.output_tokens),
+                (&latest.usage_cache_read_tokens, operation.cache_read_tokens),
+                (
+                    &latest.usage_cache_write_tokens,
+                    operation.cache_creation_tokens,
+                ),
+            ] {
+                if let Some(count) = count.filter(|count| *count > 0) {
+                    counter.add(count, &usage);
+                }
+            }
+            if let Some(count) = operation.reasoning_tokens.filter(|count| *count > 0) {
+                latest
+                    .usage_reasoning_tokens
+                    .add(count, &finished.attributes);
+            }
+        }
+    }
+
+    /// An `invoke_agent` span: the agent run's duration.
+    fn record_invoke_agent(latest: &LatestMetrics, finished: &Finished<'_>) {
+        let mut run = finished.attributes.clone();
+        run.extend(finished.labels.iter().cloned());
+        latest.invoke_agent_duration.record(finished.elapsed, &run);
+    }
+
+    /// A `retrieval` span. The metric's attributes are the operation name and,
+    /// on a failure, the error type: no agent or provider.
+    fn record_retrieval(latest: &LatestMetrics, finished: &Finished<'_>) {
+        let mut retrieval = vec![KeyValue::new("gen_ai.operation.name", "retrieval")];
+        if let Some(error) = &finished.operation.error {
+            retrieval.push(KeyValue::new("error.type", error.clone()));
+        }
+        latest
+            .retrieval_duration
+            .record(finished.elapsed, &retrieval);
+    }
+
+    /// An `execute_tool` span: the tool counts, the errors by type, and the
+    /// durations.
+    fn record_tool(&self, latest: Option<&LatestMetrics>, finished: &Finished<'_>) {
+        let mut labels = finished.labels.clone();
+        if let Some(tool) = &finished.operation.tool {
+            labels.push(KeyValue::new("gen_ai.tool.name", tool.clone()));
+        }
+        self.tool_calls.add(1, &labels);
+        let mut duration_labels = labels.clone();
+        match finished.operation.outcome.as_deref() {
+            Some("success") => self.tool_successes.add(1, &labels),
+            Some("error") => {
+                let kind = finished
+                    .operation
+                    .tool_error
+                    .clone()
+                    .unwrap_or_else(|| "error".to_owned());
+                let mut failure = labels.clone();
+                failure.push(KeyValue::new("error.type", kind.clone()));
+                self.tool_errors.add(1, &failure);
+                duration_labels.push(KeyValue::new("error.type", kind));
+            }
+            // Denied and skipped calls count as calls only.
+            _ => {}
+        }
+        self.tool_duration
+            .record(finished.elapsed, &duration_labels);
+        if let Some(latest) = latest {
+            latest
+                .execute_tool_duration
+                .record(finished.elapsed, &duration_labels);
+        }
+    }
+
+    /// A `chat` span: one model request attempt (retries and hook-rejected
+    /// turns included), with its cached and reasoning tokens.
+    fn record_chat(&self, finished: &Finished<'_>) {
+        // Cached input and reasoning tokens are subsets of the chat span's input
+        // and output counts. They go under `rig.token.type`, not
+        // `gen_ai.token.type`: the spec revision checked has no value for them on
+        // `gen_ai.client.token.usage`. Only chat spans carry them, so an agent
+        // span with the same totals does not record them twice.
+        for (kind, count) in [
+            ("cache_read", finished.operation.cache_read_tokens),
+            ("cache_creation", finished.operation.cache_creation_tokens),
+            ("reasoning", finished.operation.reasoning_tokens),
+        ] {
+            if let Some(count) = count {
+                let mut attributes = finished.attributes.clone();
+                attributes.push(KeyValue::new("rig.token.type", kind));
+                self.extra_tokens.record(count, &attributes);
+            }
+        }
+        self.requests.add(1, &finished.labels);
+        self.request_duration
+            .record(finished.elapsed, &finished.labels);
+    }
+}
 impl<S> Layer<S> for GenAiMetrics
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -519,146 +684,38 @@ where
             return;
         };
         let elapsed = started.elapsed().as_secs_f64();
-        let attributes = operation.attributes();
-        // Attributes: the agent, the tool, and the error type on a
-        // failure. Only these; the rest of the span stays out of the metrics.
+        // The agent label: the span's own, or the nearest enclosing span's.
         let mut labels = Vec::new();
         if let Some(agent) = operation.agent.clone().or_else(|| enclosing_agent(&span)) {
             labels.push(KeyValue::new("gen_ai.agent.name", agent));
         }
+        let finished = Finished {
+            name,
+            operation: &operation,
+            elapsed,
+            attributes: operation.attributes(),
+            labels,
+        };
 
         if let Some(legacy) = &self.legacy {
-            legacy.duration.record(elapsed, &attributes);
-            // Token usage only from model calls. An `invoke_agent` span that Rig
-            // creates carries the run's totals, which its chat spans already count.
-            if is_model_call(name) {
-                for (kind, count) in [
-                    ("input", operation.input_tokens),
-                    ("output", operation.output_tokens),
-                ] {
-                    if let Some(count) = count {
-                        let mut attributes = attributes.clone();
-                        attributes.push(KeyValue::new("gen_ai.token.type", kind));
-                        legacy.tokens.record(count, &attributes);
-                    }
-                }
-            }
+            Self::record_legacy(legacy, &finished);
         }
-
         if let Some(latest) = &self.latest {
-            if let Some(duration) = latest.duration_for(name) {
-                duration.record(elapsed, &attributes);
-            }
-            // The semconv asks for a 0 when the provider reported no usage,
-            // failed operations included.
-            let (input, output) = latest.tokens_for(name);
-            for (histogram, count) in [
-                (input, operation.input_tokens),
-                (output, operation.output_tokens),
-            ] {
-                if let Some(histogram) = histogram {
-                    histogram.record(count.unwrap_or(0), &attributes);
-                }
-            }
-            // Usage counters: positive contributions only. Rig does not know the
-            // modality of the tokens, so it reports `unknown`. Cache counters are
-            // subsets of the input count and reasoning of the output count; none
-            // is added to them. Reasoning has no modality.
-            if matches!(
-                name.as_str(),
-                "chat" | "text_completion" | "generate_content"
-            ) {
-                let mut usage = attributes.clone();
-                usage.push(KeyValue::new("gen_ai.token.modality", "unknown"));
-                for (counter, count) in [
-                    (&latest.usage_input_tokens, operation.input_tokens),
-                    (&latest.usage_output_tokens, operation.output_tokens),
-                    (&latest.usage_cache_read_tokens, operation.cache_read_tokens),
-                    (
-                        &latest.usage_cache_write_tokens,
-                        operation.cache_creation_tokens,
-                    ),
-                ] {
-                    if let Some(count) = count.filter(|count| *count > 0) {
-                        counter.add(count, &usage);
-                    }
-                }
-                if let Some(count) = operation.reasoning_tokens.filter(|count| *count > 0) {
-                    latest.usage_reasoning_tokens.add(count, &attributes);
-                }
-            }
+            Self::record_latest(latest, &finished);
         }
-
-        match name.as_str() {
+        match finished.name {
             "invoke_agent" => {
                 if let Some(latest) = &self.latest {
-                    let mut run = attributes.clone();
-                    run.extend(labels.iter().cloned());
-                    latest.invoke_agent_duration.record(elapsed, &run);
+                    Self::record_invoke_agent(latest, &finished);
                 }
             }
             "retrieval" => {
-                // The metric's attributes are the operation name and, on a
-                // failure, the error type: no agent or provider.
                 if let Some(latest) = &self.latest {
-                    let mut retrieval = vec![KeyValue::new("gen_ai.operation.name", "retrieval")];
-                    if let Some(error) = &operation.error {
-                        retrieval.push(KeyValue::new("error.type", error.clone()));
-                    }
-                    latest.retrieval_duration.record(elapsed, &retrieval);
+                    Self::record_retrieval(latest, &finished);
                 }
             }
-            "execute_tool" => {
-                if let Some(tool) = &operation.tool {
-                    labels.push(KeyValue::new("gen_ai.tool.name", tool.clone()));
-                }
-                self.tool_calls.add(1, &labels);
-                let mut duration_labels = labels.clone();
-                match operation.outcome.as_deref() {
-                    Some("success") => self.tool_successes.add(1, &labels),
-                    Some("error") => {
-                        let kind = operation
-                            .tool_error
-                            .clone()
-                            .unwrap_or_else(|| "error".to_owned());
-                        let mut failure = labels.clone();
-                        failure.push(KeyValue::new("error.type", kind.clone()));
-                        self.tool_errors.add(1, &failure);
-                        duration_labels.push(KeyValue::new("error.type", kind));
-                    }
-                    // Denied and skipped calls count as calls only.
-                    _ => {}
-                }
-                self.tool_duration.record(elapsed, &duration_labels);
-                if let Some(latest) = &self.latest {
-                    latest
-                        .execute_tool_duration
-                        .record(elapsed, &duration_labels);
-                }
-            }
-            // One `chat` span per model request attempt (retries and hook-rejected
-            // turns included).
-            "chat" => {
-                // Cached input and reasoning tokens are subsets of the chat
-                // span's input and output counts. They go under
-                // `rig.token.type`, not `gen_ai.token.type`: the spec revision
-                // checked has no value for them on `gen_ai.client.token.usage`. Only
-                // chat spans carry them, so an agent span with the same totals
-                // does not record them twice.
-                for (kind, count) in [
-                    ("cache_read", operation.cache_read_tokens),
-                    ("cache_creation", operation.cache_creation_tokens),
-                    ("reasoning", operation.reasoning_tokens),
-                ] {
-                    if let Some(count) = count {
-                        let mut attributes = attributes.clone();
-                        attributes.push(KeyValue::new("rig.token.type", kind));
-                        self.extra_tokens.record(count, &attributes);
-                    }
-                }
-                self.requests.add(1, &labels);
-                self.request_duration.record(elapsed, &labels);
-            }
+            "execute_tool" => self.record_tool(self.latest.as_ref(), &finished),
+            "chat" => self.record_chat(&finished),
             _ => {}
         }
     }

@@ -7,7 +7,7 @@ use futures::StreamExt;
 use tracing::Instrument;
 
 use crate::evaluator::clamp;
-use crate::target::{TRIAL_DEADLINE, deadline_in, timeout_message};
+use crate::target::{TRIAL_DEADLINE, deadline_in, until_deadline};
 use crate::{
     Case, Dataset, Evaluator, Report, Score, Sink, SinkError, Target, Trial, TrialResult,
     TurnFailed,
@@ -252,82 +252,91 @@ impl Experiment {
             eval.repetition = repetition as i64,
         );
         async move {
-            let started = Instant::now();
-            let deadline = self.trial_timeout.and_then(deadline_in);
-            let run = TRIAL_DEADLINE.scope(deadline, target.run(case));
-            let ran = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline.at, run)
-                    .await
-                    .unwrap_or_else(|_| Err(timeout_message(deadline.limit).into())),
-                None => run.await,
-            };
-            let mut trial = Trial::new(case.id.clone(), repetition, "");
-            trial.latency = started.elapsed();
-            match ran {
-                Ok(output) => {
-                    trial.output = output.output;
-                    trial.tool_calls = output.tool_calls;
-                    trial.usage = output.usage;
-                    trial.session_id = output.session_id;
-                    trial.transcript = output.transcript;
-                }
-                Err(error) => {
-                    // A multi-turn run that failed part way keeps the turns
-                    // it completed.
-                    if let Some(failed) = error.downcast_ref::<TurnFailed>() {
-                        trial.output = failed.partial.output.clone();
-                        trial.tool_calls = failed.partial.tool_calls.clone();
-                        trial.usage = failed.partial.usage;
-                        trial.session_id = failed.partial.session_id.clone();
-                        trial.transcript = failed.partial.transcript.clone();
-                    }
-                    trial.error = Some(error.to_string());
-                }
-            }
-            let mut scores = Vec::with_capacity(self.evaluators.len());
-            for evaluator in &self.evaluators {
-                let name = evaluator.name();
-                let failed =
-                    |explanation: String| Score::fail(name, explanation).with_label("error");
-                let mut score = match self.trial_timeout.and_then(deadline_in) {
-                    Some(deadline) => {
-                        match tokio::time::timeout_at(deadline.at, evaluator.evaluate(case, &trial))
-                            .await
-                        {
-                            Ok(result) => result.unwrap_or_else(|error| failed(error.to_string())),
-                            Err(_) => failed(timeout_message(deadline.limit)),
-                        }
-                    }
-                    None => evaluator
-                        .evaluate(case, &trial)
-                        .await
-                        .unwrap_or_else(|error| failed(error.to_string())),
-                };
-                score.evaluator = name.to_owned();
-                score.value = clamp(score.value);
-                let label =
-                    score
-                        .label
-                        .as_deref()
-                        .unwrap_or(if score.passed { "pass" } else { "fail" });
-                let explanation = if self.record_content {
-                    score.explanation.as_deref()
-                } else {
-                    None
-                };
-                tracing::info!(
-                    gen_ai.evaluation.name = %score.evaluator,
-                    gen_ai.evaluation.score.value = score.value,
-                    gen_ai.evaluation.score.label = %label,
-                    gen_ai.evaluation.explanation = explanation,
-                    "gen_ai.evaluation.result"
-                );
-                scores.push(score);
-            }
+            let trial = self.run_target(target, case, repetition).await;
+            let scores = self.score(case, &trial).await;
             (index, TrialResult { trial, scores })
         }
         .instrument(span)
         .await
+    }
+
+    /// Run the target on `case` under the trial timeout, and keep what it
+    /// produced, or the error it failed with.
+    async fn run_target(&self, target: &dyn Target, case: &Case, repetition: usize) -> Trial {
+        let started = Instant::now();
+        let deadline = self.trial_timeout.and_then(deadline_in);
+        let run = TRIAL_DEADLINE.scope(deadline, target.run(case));
+        let ran = until_deadline(deadline, run)
+            .await
+            .unwrap_or_else(|message| Err(message.into()));
+        let mut trial = Trial::new(case.id.clone(), repetition, "");
+        trial.latency = started.elapsed();
+        match ran {
+            Ok(output) => {
+                trial.output = output.output;
+                trial.tool_calls = output.tool_calls;
+                trial.usage = output.usage;
+                trial.session_id = output.session_id;
+                trial.transcript = output.transcript;
+            }
+            Err(error) => {
+                // A multi-turn run that failed part way keeps the turns it
+                // completed.
+                if let Some(failed) = error.downcast_ref::<TurnFailed>() {
+                    trial.output = failed.partial.output.clone();
+                    trial.tool_calls = failed.partial.tool_calls.clone();
+                    trial.usage = failed.partial.usage;
+                    trial.session_id = failed.partial.session_id.clone();
+                    trial.transcript = failed.partial.transcript.clone();
+                }
+                trial.error = Some(error.to_string());
+            }
+        }
+        trial
+    }
+
+    /// Score `trial` with every evaluator, in order.
+    async fn score(&self, case: &Case, trial: &Trial) -> Vec<Score> {
+        let mut scores = Vec::with_capacity(self.evaluators.len());
+        for evaluator in &self.evaluators {
+            scores.push(self.score_with(evaluator.as_ref(), case, trial).await);
+        }
+        scores
+    }
+
+    /// Score `trial` with one evaluator under the trial timeout, and record
+    /// the score on the trial span.
+    async fn score_with(&self, evaluator: &dyn Evaluator, case: &Case, trial: &Trial) -> Score {
+        let name = evaluator.name();
+        let failed = |explanation: String| Score::fail(name, explanation).with_label("error");
+        let scored = until_deadline(
+            self.trial_timeout.and_then(deadline_in),
+            evaluator.evaluate(case, trial),
+        )
+        .await;
+        let mut score = match scored {
+            Ok(result) => result.unwrap_or_else(|error| failed(error.to_string())),
+            Err(message) => failed(message),
+        };
+        score.evaluator = name.to_owned();
+        score.value = clamp(score.value);
+        let label = score
+            .label
+            .as_deref()
+            .unwrap_or(if score.passed { "pass" } else { "fail" });
+        let explanation = if self.record_content {
+            score.explanation.as_deref()
+        } else {
+            None
+        };
+        tracing::info!(
+            gen_ai.evaluation.name = %score.evaluator,
+            gen_ai.evaluation.score.value = score.value,
+            gen_ai.evaluation.score.label = %label,
+            gen_ai.evaluation.explanation = explanation,
+            "gen_ai.evaluation.result"
+        );
+        score
     }
 }
 

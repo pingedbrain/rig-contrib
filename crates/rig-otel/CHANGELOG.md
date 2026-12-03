@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Internal: split the GenAI metrics close handler and the exporter setup into named steps; no API or behaviour change.
+
 ## 0.47.13 (2026-12-03)
 
 - Added: `AGENTCORE_SESSION_HEADER`, the header AWS Bedrock AgentCore Runtime names the session in, and `continue_trace(span, headers, fallback_session)`, which makes a span continue the caller's trace in that session. The fallback session applies when the header is missing, empty or not text. Also added: `SetParentError`, the error `continue_trace` and `set_session` return.
