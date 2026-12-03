@@ -2,6 +2,12 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Added: `AgentCoreApp::event_buffer(n)` opts a `/ws` run into a bounded event queue (`DEFAULT_EVENT_BUFFER`, 256 events). A client that reads slowly then makes the run wait, so memory stays bounded. Off by default, so 0.47.x behaves as before; the bounded queue is planned to become the default in 0.48 (#98).
+- Added: `AgentCoreApp::send_timeout(d)` (`DEFAULT_SEND_TIMEOUT`, 60 s) stops a `/ws` run with a bounded queue whose client has not read an event for that long. It has no effect without `event_buffer`.
+- Docs: an `/invocations` stream's events still queue in memory without a limit, so a stream that stops reading holds its events until the run ends or `max_run_duration` stops it. Its run is not paced by the client.
+
 ## 0.47.12 (2026-12-02)
 
 - Fixed: a `/ws` run no longer loses streamed text deltas when the client sends a ping during the run.

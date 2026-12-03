@@ -147,10 +147,19 @@ and `/ping`. It needs no setting.
   Pings are answered during a run.
 - A message over `max_request_bytes` gets an error frame, and the connection closes.
 - A `/ws` client that disconnects cancels the agent's run. A reply that has finished is still saved.
-- A `/ws` client that reads slowly does not slow the run: its events queue in memory until the run
-  ends or `max_run_duration` stops it.
-  An `/invocations` stream that disconnects does not cancel its run; it runs until it ends or
-  `max_run_duration` stops it. Changing that is tracked in [#98](https://github.com/pingedbrain/rig-contrib/issues/98).
+- A `/ws` run queues its events in memory without a limit by default: a client that stops reading
+  while its TCP connection stays open does not stop the run, and the events pile up until the run
+  ends or `max_run_duration` stops it. Set `event_buffer(n)` to opt in to a bounded queue (256
+  events is `DEFAULT_EVENT_BUFFER`). With it, a client that reads slowly makes the run wait, so
+  memory stays bounded. The run resumes as the client reads. A client that stops reading holds its
+  run and its slot until it reads again, its socket errors, or the send timeout (`send_timeout`,
+  60 s by default) or `max_run_duration` stops the run. When the run stops with the queue full, the
+  client gets the text it has read and no terminal frame. The bounded queue is planned to become
+  the default in 0.48 (see [#98](https://github.com/pingedbrain/rig-contrib/issues/98)).
+- An `/invocations` stream is not paced by its client: its events queue in memory until the run
+  ends or `max_run_duration` stops it. A stream that disconnects does not cancel its run, so the
+  run finishes even with nobody reading. Changing the cancellation is tracked in
+  [#98](https://github.com/pingedbrain/rig-contrib/issues/98).
 - Open sockets are not capped and have no idle timeout. Bound the runs with
   `max_concurrent_tasks` and `max_run_duration`.
 
