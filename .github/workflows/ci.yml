@@ -57,7 +57,8 @@ jobs:
       - run: cargo +1.97.1 check --workspace --all-targets --all-features
 
   deny:
-    name: advisories, licenses, bans and sources
+    # The job name is a required status check on main; keep it when the checks change.
+    name: advisories and licenses
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
