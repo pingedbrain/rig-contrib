@@ -45,7 +45,7 @@ rig-rmcp = "0.47"
 rmcp = { version = "3.12", features = ["client", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 http = "1"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
 [lints]
 workspace = true

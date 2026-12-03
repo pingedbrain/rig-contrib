@@ -28,7 +28,7 @@ tracing = "0.1"
 [dev-dependencies]
 anyhow = "1"
 opentelemetry = "0.32"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 # The serve example exports traces over OTLP (rig-otel's default feature).
 rig-otel = { version = "0.47.0", path = "../rig-otel" }
 tokio-tungstenite = "0.29"

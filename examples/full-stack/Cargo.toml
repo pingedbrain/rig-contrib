@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 rig-a2a = { path = "../../crates/rig-a2a", features = ["otel"] }
 rig-agent = "0.47"
 rig-core = { version = "0.47", features = ["reqwest", "rustls"] }
