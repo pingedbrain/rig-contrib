@@ -133,9 +133,29 @@ impl TelemetryBuilder {
     /// `service.name=…,aws.log.group.names=/aws/bedrock-agentcore/runtimes/RUNTIME_ID`,
     /// as AWS documents.
     pub async fn aws_cloudwatch(self) -> Result<Self, InitError> {
+        tokio::runtime::Handle::try_current().map_err(|_| InitError::Aws(AwsError::NoRuntime))?;
+        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        self.aws_cloudwatch_with(&config)
+    }
+
+    /// Export to Amazon CloudWatch's OTLP endpoints in the region of `config`,
+    /// signed with its credentials. Use it when the process already has an AWS
+    /// config, so the exporters do not load a second one. Call it from inside
+    /// a tokio runtime. [`aws_cloudwatch`](Self::aws_cloudwatch) does this with
+    /// the default config.
+    ///
+    /// The config's region must be set, and it must have a credentials
+    /// provider. The credentials themselves are resolved when a request is
+    /// signed, not here.
+    ///
+    /// # Errors
+    ///
+    /// [`InitError::Aws`] with [`AwsError::NoRuntime`] outside a tokio runtime,
+    /// [`AwsError::NoRegion`] when `config` has no region, and
+    /// [`AwsError::NoCredentials`] when it has no credentials provider.
+    pub fn aws_cloudwatch_with(self, config: &aws_config::SdkConfig) -> Result<Self, InitError> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| InitError::Aws(AwsError::NoRuntime))?;
-        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         let region = config
             .region()
             .ok_or(InitError::Aws(AwsError::NoRegion))?

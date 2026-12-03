@@ -84,7 +84,7 @@ use crate::history::{
 };
 
 /// The header AgentCore Runtime names the session with.
-pub const SESSION_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
+pub const SESSION_HEADER: &str = rig_otel::AGENTCORE_SESSION_HEADER;
 
 /// The port AgentCore Runtime sends the HTTP protocol to.
 pub const DEFAULT_PORT: u16 = 8080;
@@ -598,7 +598,7 @@ fn start_run(
         span.record("agentcore.invocation.user_prompt", prompt.as_str());
     }
     // Without an OpenTelemetry layer there is nothing to continue: fine.
-    let _ = rig_otel::set_session(&span, session.clone(), Some(rig_otel::extract(headers)));
+    let _ = rig_otel::continue_trace(&span, headers, &session);
     Some(Run {
         session,
         prompt,

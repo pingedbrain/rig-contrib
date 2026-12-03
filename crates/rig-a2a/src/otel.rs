@@ -8,9 +8,6 @@ use a2a_client::ServiceParams;
 use a2a_client::middleware::CallInterceptor;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
-/// The header AWS Bedrock AgentCore Runtime passes its session id in.
-const AGENTCORE_SESSION: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
-
 /// Adds the current span's trace context to every v1.0 call.
 pub(crate) struct TraceContext;
 
@@ -45,13 +42,7 @@ pub(crate) fn continue_trace(span: &tracing::Span, params: &ServiceParams, conte
             }
         }
     }
-    let session = params
-        .get(AGENTCORE_SESSION)
-        .and_then(|values| values.first())
-        .map(String::as_str)
-        .filter(|id| !id.is_empty())
-        .unwrap_or(context_id);
-    if let Err(error) = rig_otel::set_session(span, session, Some(rig_otel::extract(&headers))) {
+    if let Err(error) = rig_otel::continue_trace(span, &headers, context_id) {
         // No OpenTelemetry layer installed: nothing to continue.
         tracing::debug!(%error, "the A2A task does not continue the caller's trace");
     }

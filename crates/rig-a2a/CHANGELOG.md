@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-a2a 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Internal: the task span continues the caller's trace through rig-otel's shared helper. Nothing user-visible changes.
+
 ## 0.47.12 (2026-12-02)
 
 - `RemoteAgentBuilder` `Debug` output shows `<redacted>` in place of the bearer token.

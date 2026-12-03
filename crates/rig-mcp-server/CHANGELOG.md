@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Internal: the AgentCore session header name comes from rig-otel. Nothing user-visible changes.
+
 ## 0.47.12 (2026-12-02)
 
 - Fix: plain tools now honour client cancellation and `max_run_duration`, as agents already did. A cancelled or timed-out tool call frees its concurrency slot.
