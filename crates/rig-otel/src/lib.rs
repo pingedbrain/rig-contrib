@@ -245,44 +245,38 @@ impl TelemetryBuilder {
         }
         let resource = resource.build();
 
-        let mut traces = SdkTracerProvider::builder()
+        let traces = SdkTracerProvider::builder()
             .with_resource(resource.clone())
             .with_span_processor(session::SessionSpanProcessor);
-        traces = match self.span_exporter {
-            Some(add) => add(traces),
-            #[cfg(feature = "otlp")]
-            None => {
-                let (url, problem) =
-                    endpoint::resolve("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "v1/traces");
-                problems.extend(problem);
-                let exporter = opentelemetry_otlp::SpanExporter::builder()
-                    .with_http()
-                    .build()
-                    .map_err(InitError::SpanExporter)?;
-                traces.with_batch_exporter(endpoint::Spans::new(exporter, url))
-            }
-            #[cfg(not(feature = "otlp"))]
-            None => return Err(InitError::NoExporter),
-        };
+        #[cfg(feature = "otlp")]
+        let traces = with_exporter(self.span_exporter, traces, |traces| {
+            let (url, problem) =
+                endpoint::resolve("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "v1/traces");
+            problems.extend(problem);
+            let exporter = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .build()
+                .map_err(InitError::SpanExporter)?;
+            Ok(traces.with_batch_exporter(endpoint::Spans::new(exporter, url)))
+        })?;
+        #[cfg(not(feature = "otlp"))]
+        let traces = with_exporter(self.span_exporter, traces, |_| Err(InitError::NoExporter))?;
         let tracer_provider = traces.build();
 
-        let mut meters = SdkMeterProvider::builder().with_resource(resource);
-        meters = match self.metric_exporter {
-            Some(add) => add(meters),
-            #[cfg(feature = "otlp")]
-            None => {
-                let (url, problem) =
-                    endpoint::resolve("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "v1/metrics");
-                problems.extend(problem);
-                let exporter = opentelemetry_otlp::MetricExporter::builder()
-                    .with_http()
-                    .build()
-                    .map_err(InitError::MetricExporter)?;
-                meters.with_periodic_exporter(endpoint::Metrics::new(exporter, url))
-            }
-            #[cfg(not(feature = "otlp"))]
-            None => return Err(InitError::NoExporter),
-        };
+        let meters = SdkMeterProvider::builder().with_resource(resource);
+        #[cfg(feature = "otlp")]
+        let meters = with_exporter(self.metric_exporter, meters, |meters| {
+            let (url, problem) =
+                endpoint::resolve("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "v1/metrics");
+            problems.extend(problem);
+            let exporter = opentelemetry_otlp::MetricExporter::builder()
+                .with_http()
+                .build()
+                .map_err(InitError::MetricExporter)?;
+            Ok(meters.with_periodic_exporter(endpoint::Metrics::new(exporter, url)))
+        })?;
+        #[cfg(not(feature = "otlp"))]
+        let meters = with_exporter(self.metric_exporter, meters, |_| Err(InitError::NoExporter))?;
         let meter_provider = meters.build();
 
         let scope = InstrumentationScope::builder(SCOPE)
@@ -342,6 +336,19 @@ impl TelemetryBuilder {
         opentelemetry::global::set_tracer_provider(telemetry.tracer_provider.clone());
         opentelemetry::global::set_meter_provider(telemetry.meter_provider.clone());
         Ok(telemetry)
+    }
+}
+
+/// Applies one signal's exporter: the one the builder was given, or else
+/// `otlp`, which builds the OTLP exporter from the environment.
+fn with_exporter<B>(
+    custom: Option<Box<dyn FnOnce(B) -> B>>,
+    builder: B,
+    otlp: impl FnOnce(B) -> Result<B, InitError>,
+) -> Result<B, InitError> {
+    match custom {
+        Some(add) => Ok(add(builder)),
+        None => otlp(builder),
     }
 }
 

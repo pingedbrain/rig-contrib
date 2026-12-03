@@ -45,6 +45,20 @@ pub(crate) fn timeout_message(limit: Duration) -> String {
     format!("timed out after {}s", limit.as_secs_f64())
 }
 
+/// Awaits `call` until `deadline`, when there is one. A call that outlives
+/// it is `Err` with the timeout message.
+pub(crate) async fn until_deadline<T>(
+    deadline: Option<Deadline>,
+    call: impl Future<Output = T>,
+) -> Result<T, String> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.at, call)
+            .await
+            .map_err(|_| timeout_message(deadline.limit)),
+        None => Ok(call.await),
+    }
+}
+
 /// The longest tool result kept, in bytes; a longer one is cut at a char
 /// boundary and marked `[truncated]`.
 const MAX_RESULT_BYTES: usize = 4096;
@@ -291,13 +305,11 @@ impl Target for Agent {
                 }
                 // Under a trial deadline the turn stops at it, while the
                 // completed turns are still in hand.
-                let outcome: Result<_, TargetError> = match deadline {
-                    Some(deadline) => match tokio::time::timeout_at(deadline.at, run.run()).await {
+                let outcome: Result<_, TargetError> =
+                    match until_deadline(deadline, run.run()).await {
                         Ok(result) => result.map_err(Into::into),
-                        Err(_) => Err(timeout_message(deadline.limit).into()),
-                    },
-                    None => run.run().await.map_err(Into::into),
-                };
+                        Err(message) => Err(message.into()),
+                    };
                 let response = match outcome {
                     Ok(response) => response,
                     Err(error) => return Err(turn_error(multi, number + 1, output, error)),
