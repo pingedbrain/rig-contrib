@@ -8,10 +8,7 @@ use rig_mcp_server::McpServer;
 
 /// Binds first, then serves the router at the bound address.
 async fn serve(server: McpServer) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let app = server.into_router()?;
-    tokio::spawn(async move { rig_mcp_server::axum::serve(listener, app).await });
+    let (address, _) = rig_contrib_testkit::server::serve(server.into_router()?).await?;
     Ok(address.to_string())
 }
 

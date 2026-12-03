@@ -1,6 +1,7 @@
 //! The v0.3 surface, the bearer token and the client timeout, over loopback.
 #![cfg(not(target_family = "wasm"))]
 
+use rig_contrib_testkit::server::serve_with_url;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,15 +15,14 @@ use tokio::sync::Notify;
 
 /// Bind first, then build the server at the bound URL.
 async fn serve_agent(agent: Agent, token: Option<&str>) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let mut server = A2aServer::new(agent, &url);
-    if let Some(token) = token {
-        server = server.bearer_token(token);
-    }
-    let app = server.into_router();
-    tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
-    Ok(url)
+    serve_with_url(|url| {
+        let mut server = A2aServer::new(agent, url);
+        if let Some(token) = token {
+            server = server.bearer_token(token);
+        }
+        server.into_router()
+    })
+    .await
 }
 
 fn echo(replies: &[&str]) -> Agent {

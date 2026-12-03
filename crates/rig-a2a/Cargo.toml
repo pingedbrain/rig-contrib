@@ -40,6 +40,8 @@ rig-otel = { workspace = true, optional = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+# Unpublished. Path-only, so cargo publish strips it from the packaged manifest.
+rig-contrib-testkit = { path = "../rig-contrib-testkit" }
 rig-agent = { workspace = true, features = ["test-utils"] }
 rig-core = { workspace = true, features = ["reqwest", "rustls", "test-utils"] }
 anyhow = { workspace = true }

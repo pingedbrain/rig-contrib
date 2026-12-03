@@ -3,16 +3,15 @@
 
 use anyhow::ensure;
 use reqwest::header::HOST;
+use rig_contrib_testkit::guard::assert_host_guard;
 use rig_mcp_server::McpServer;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Binds first, then serves the MCP router at the bound address.
 async fn serve(server: McpServer) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let app = server.tool(super::mcp::Add).into_router()?;
-    tokio::spawn(async move { rig_mcp_server::axum::serve(listener, app).await });
+    let (address, _) =
+        rig_contrib_testkit::server::serve(server.tool(super::mcp::Add).into_router()?).await?;
     Ok(address.to_string())
 }
 
@@ -47,7 +46,7 @@ async fn by_default_loopback_names_pass_and_another_host_gets_403() -> anyhow::R
             .await?
             .is_success()
     );
-    ensure!(status_with_host(&address, "evil.example").await? == 403);
+    assert_host_guard(&format!("http://{address}"), "/mcp", "evil.example").await?;
     Ok(())
 }
 
@@ -62,7 +61,12 @@ async fn an_explicit_list_replaces_the_default() -> anyhow::Result<()> {
             .await?
             .is_success()
     );
-    ensure!(status_with_host(&address, &format!("localhost:{port}")).await? == 403);
+    assert_host_guard(
+        &format!("http://{address}"),
+        "/mcp",
+        &format!("localhost:{port}"),
+    )
+    .await?;
     Ok(())
 }
 
