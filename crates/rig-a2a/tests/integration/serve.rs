@@ -1,6 +1,7 @@
 //! An agent served on a loopback port, driven by the official A2A client.
 #![cfg(not(target_family = "wasm"))]
 
+use rig_contrib_testkit::server::serve_with_url;
 use std::sync::Arc;
 
 use a2a_client::agent_card::AgentCardResolver;
@@ -55,11 +56,7 @@ impl Tool for MockControlledTool {
 
 /// Serve `agent` on a free loopback port and return its base URL.
 pub(super) async fn serve(agent: Agent) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let app = A2aServer::new(agent, &url).into_router();
-    tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
-    Ok(url)
+    serve_with_url(|url| A2aServer::new(agent, url).into_router()).await
 }
 
 /// A client of the agent at `url` over `binding`, chosen from its card.
@@ -88,13 +85,7 @@ fn answer(task: &Task) -> Option<String> {
     Some(artifact.parts.iter().filter_map(Part::as_text).collect())
 }
 
-pub(super) fn reply(chunks: &[&str]) -> Vec<MockStreamEvent> {
-    chunks
-        .iter()
-        .map(|chunk| MockStreamEvent::text(*chunk))
-        .chain([MockStreamEvent::final_response_with_default_usage()])
-        .collect()
-}
+pub(super) use rig_contrib_testkit::model::text_turn as reply;
 
 #[tokio::test]
 async fn a_context_streams_and_remembers_over_both_bindings() -> anyhow::Result<()> {

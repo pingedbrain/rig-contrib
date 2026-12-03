@@ -7,6 +7,7 @@ use anyhow::ensure;
 use rig_a2a::a2a::TaskState;
 use rig_a2a::{A2aServer, RemoteAgent};
 use rig_agent::{Agent, AgentBuilder};
+use rig_contrib_testkit::server::serve_with_url;
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 
@@ -48,11 +49,7 @@ fn tool_then_answer(final_text: Option<&str>) -> MockCompletionModel {
 }
 
 async fn serve(agent: Agent) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let app = A2aServer::new(agent, &url).into_router();
-    tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
-    Ok(url)
+    serve_with_url(|url| A2aServer::new(agent, url).into_router()).await
 }
 
 #[tokio::test]

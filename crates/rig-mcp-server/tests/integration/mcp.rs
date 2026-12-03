@@ -57,13 +57,7 @@ struct Task {
 }
 
 pub(crate) fn streaming_agent(name: &str, replies: &[&[&str]]) -> (Agent, MockCompletionModel) {
-    let model = MockCompletionModel::from_stream_turns(replies.iter().map(|chunks| {
-        chunks
-            .iter()
-            .map(|chunk| MockStreamEvent::text(*chunk))
-            .chain([MockStreamEvent::final_response_with_default_usage()])
-            .collect::<Vec<_>>()
-    }));
+    let model = rig_contrib_testkit::model::scripted_model(replies);
     let agent = AgentBuilder::new(model.clone())
         .name(name)
         .description("Answers questions.")
@@ -325,21 +319,15 @@ async fn http_needs_the_bearer_token() -> anyhow::Result<()> {
     use rmcp::transport::StreamableHttpClientTransport;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/mcp", listener.local_addr()?);
     let app = McpServer::new("test")
         .tool(Add)
         .bearer_token("s3cret")
         .into_router()?;
-    tokio::spawn(async move { rig_mcp_server::axum::serve(listener, app).await });
+    let (address, _) = rig_contrib_testkit::server::serve(app).await?;
+    let url = format!("http://{address}/mcp");
 
-    let anonymous = reqwest::Client::new()
-        .post(&url)
-        .header("accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
-        .send()
+    rig_contrib_testkit::guard::assert_bearer_guard(&format!("http://{address}"), "/mcp", "s3cret")
         .await?;
-    ensure!(anonymous.status() == 401, "{}", anonymous.status());
 
     let config = StreamableHttpClientTransportConfig::with_uri(url).auth_header("s3cret");
     let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;

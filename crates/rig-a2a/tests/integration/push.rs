@@ -1,6 +1,7 @@
 //! Push notifications (off by default, opt-in on the server) and resubscribe.
 #![cfg(not(target_family = "wasm"))]
 
+use rig_contrib_testkit::server::serve_with_url;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,11 +32,7 @@ async fn serve_with(
     agent: Agent,
     configure: impl FnOnce(A2aServer) -> A2aServer,
 ) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let app = configure(A2aServer::new(agent, &url)).into_router();
-    tokio::spawn(async move { rig_a2a::axum::serve(listener, app).await });
-    Ok(url)
+    serve_with_url(|url| configure(A2aServer::new(agent, url)).into_router()).await
 }
 
 /// A client that sends the bearer token on every call.

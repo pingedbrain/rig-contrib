@@ -1,0 +1,21 @@
+[package]
+name = "rig-contrib-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Test helpers shared by the rig-contrib crates. Not published."
+# Never published. Server crates depend on it as a path-only dev-dependency,
+# which `cargo publish` strips from their packaged manifests.
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+reqwest = { workspace = true }
+rig-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["net", "rt"] }
+
+[lints]
+workspace = true
