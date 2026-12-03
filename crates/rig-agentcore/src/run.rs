@@ -62,6 +62,7 @@ pub(crate) fn start_run(
     // of its own), with the prompt and the answer when content is recorded.
     let agent_name = app.inner.agent.name().unwrap_or("agent").to_owned();
     let span = tracing::info_span!(
+        target: "rig_agentcore",
         "agentcore.invocation",
         otel.name = %format!("invoke_agent {agent_name}"),
         otel.kind = "server",
@@ -109,7 +110,7 @@ pub(crate) async fn prepare(
     let history = match within(deadline, history_of(inner, session)).await {
         Ok(Ok(history)) => history,
         Ok(Err(failure)) => {
-            tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not load the conversation");
+            tracing::warn!(target: "rig_agentcore", error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not load the conversation");
             return Err(Stop::Load);
         }
         Err(_) => {
@@ -188,19 +189,19 @@ async fn save(inner: &Inner, session: &str, messages: Vec<Message>) {
         None => inner.window.as_ref(),
     };
     if let Err(failure) = inner.history.append(session, messages, window).await {
-        tracing::warn!(error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not save the conversation");
+        tracing::warn!(target: "rig_agentcore", error = %logged(inner.records_invocation_content(), "store_error", &failure), "could not save the conversation");
     }
 }
 
 /// Logs a run the agent failed. Its error text is logged only with
 /// `record_content`, as [`logged`] describes.
 pub(crate) fn agent_failed(inner: &Inner, failure: &dyn Display) {
-    tracing::warn!(error = %logged(inner.records_invocation_content(), "run_failed", failure), "agent run failed");
+    tracing::warn!(target: "rig_agentcore", error = %logged(inner.records_invocation_content(), "run_failed", failure), "agent run failed");
 }
 
 /// Logs a run that passed `max_run_duration`.
 pub(crate) fn log_timeout(max: Option<Duration>) {
-    tracing::warn!(max = ?max, "agent run took too long");
+    tracing::warn!(target: "rig_agentcore", max = ?max, "agent run took too long");
 }
 
 /// The deadline for an invocation's run, from the start of the invocation.

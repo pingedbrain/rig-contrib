@@ -3,8 +3,8 @@
 use std::net::SocketAddr;
 
 use axum::Json;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::routing::{get, post};
+use axum::extract::State;
+use axum::routing::get;
 use serde_json::json;
 
 use crate::app::AgentCoreApp;
@@ -37,10 +37,7 @@ impl AgentCoreApp {
     pub fn router(self) -> axum::Router {
         let limit = self.inner.max_request_bytes;
         axum::Router::new()
-            .route(
-                "/invocations",
-                post(invoke::invoke).layer(DefaultBodyLimit::max(limit)),
-            )
+            .route("/invocations", invoke::route(limit))
             .route("/ping", get(ping))
             .route("/ws", get(ws::socket))
             .with_state(self)
@@ -100,6 +97,7 @@ fn port_from_env(value: Result<String, std::env::VarError>) -> u16 {
     };
     value.parse().unwrap_or_else(|_| {
         tracing::warn!(
+            target: "rig_agentcore",
             port = %value,
             "PORT is not a port number from 0 to 65535; serving on {DEFAULT_PORT} instead"
         );

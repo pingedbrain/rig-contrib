@@ -5,10 +5,11 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodRouter, post};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
@@ -23,13 +24,18 @@ use crate::run::{
     prepare, session_header, start_run, timeout_text, within,
 };
 
-/// The `/invocations` body: AgentCore passes the caller's payload as is.
-#[derive(Deserialize)]
-pub(crate) struct Invocation {
-    pub(crate) prompt: String,
+/// The `POST /invocations` route, with the body limit `limit` bytes.
+pub(crate) fn route(limit: usize) -> MethodRouter<AgentCoreApp> {
+    post(invoke).layer(DefaultBodyLimit::max(limit))
 }
 
-pub(crate) async fn invoke(
+/// The `/invocations` body: AgentCore passes the caller's payload as is.
+#[derive(Deserialize)]
+struct Invocation {
+    prompt: String,
+}
+
+async fn invoke(
     State(app): State<AgentCoreApp>,
     headers: HeaderMap,
     body: Result<Json<Invocation>, axum::extract::rejection::JsonRejection>,

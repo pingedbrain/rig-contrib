@@ -2,14 +2,14 @@
 //! JSON object, and the receiver the two transports read it from. Server-sent
 //! events read them as they are; `/ws` turns them into frames.
 
+use std::time::Duration;
+
 use futures::StreamExt;
 use rig_agent::agent::MultiTurnStreamItem;
 use rig_core::streaming::{Item, StreamEvent};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tracing::Instrument;
-
-use std::time::Duration;
 
 use crate::app::{AgentCoreApp, Inner};
 use crate::run::{
@@ -222,6 +222,7 @@ fn stalled(inner: &Inner, sink: &Sink, stall: Stall) {
     match stall {
         Stall::Deadline => log_timeout(inner.max_run),
         Stall::SendTimeout => tracing::warn!(
+            target: "rig_agentcore",
             wait = ?inner.send_timeout,
             "a /ws client did not read its queued events in time; the run is stopped"
         ),

@@ -52,6 +52,13 @@ struct Running {
     stashed: Option<serde_json::Value>,
 }
 
+/// `GET /ws`: the WebSocket upgrade. Each text message is one `/invocations`
+/// body, and its session is the one named by the upgrade's session header,
+/// else the `session_id` in the message, else a fresh id shared by the
+/// connection. Replies are `agent_text`, `agent_response` and `error` frames,
+/// each carrying `session_id` and `message_type`. A message is limited to
+/// `max_request_bytes`. Events queue without a limit unless
+/// [`AgentCoreApp::event_buffer`] bounds them.
 pub(crate) async fn socket(
     State(app): State<AgentCoreApp>,
     headers: HeaderMap,
