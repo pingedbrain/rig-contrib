@@ -417,7 +417,7 @@ pub(crate) async fn summarize(
         }
         Err(error) => {
             span.record("agentcore.summary.outcome", "failed");
-            let shown = crate::logged(record_content, error.kind(), &error);
+            let shown = crate::run::logged(record_content, error.kind(), &error);
             tracing::warn!(parent: &span, error = %shown, "could not summarize the conversation; keeping its full history");
             None
         }
