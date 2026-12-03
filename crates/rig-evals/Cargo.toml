@@ -18,36 +18,36 @@ multiagent = ["dep:rig-multiagent"]
 agentcore = ["dep:aws-config", "dep:aws-sdk-bedrockagentcore", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types", "dep:uuid"]
 
 [dependencies]
-aws-config = { version = "1", default-features = false, features = ["rustls", "rt-tokio", "credentials-process", "sso"], optional = true }
-aws-sdk-bedrockagentcore = { version = "1.90", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-aws-sdk-cloudwatchlogs = { version = "1.167", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-aws-smithy-types = { version = "1", optional = true }
-futures = "0.3"
+aws-config = { workspace = true, features = ["rustls", "rt-tokio", "credentials-process", "sso"], optional = true }
+aws-sdk-bedrockagentcore = { workspace = true, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-cloudwatchlogs = { workspace = true, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-smithy-types = { workspace = true, optional = true }
+futures = { workspace = true }
 regex = "1"
-rig-agent = { version = "0.47", default-features = false }
-rig-core = { version = "0.47", default-features = false }
-rig-multiagent = { version = "0.47.0", path = "../rig-multiagent", optional = true }
-schemars = "1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
-tracing = "0.1"
-uuid = { version = "1", features = ["v4"], optional = true }
+rig-agent = { workspace = true }
+rig-core = { workspace = true }
+rig-multiagent = { workspace = true, optional = true }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4"], optional = true }
 
 [dev-dependencies]
-opentelemetry = "0.32"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
-rig-agent = { version = "0.47", default-features = false, features = ["test-utils"] }
-rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
-rig-otel = { version = "0.47.0", path = "../rig-otel", default-features = false }
-aws-credential-types = "1"
-aws-smithy-http-client = { version = "1.5.3", features = ["test-util"] }
-aws-smithy-types = "1"
-http = "1"
-tempfile = "3"
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+rig-agent = { workspace = true, features = ["test-utils"] }
+rig-core = { workspace = true, features = ["reqwest", "rustls", "test-utils"] }
+rig-otel = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-smithy-http-client = { workspace = true, features = ["test-util"] }
+aws-smithy-types = { workspace = true }
+http = { workspace = true }
+tempfile = { workspace = true }
 xmlparser = "0.13"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { workspace = true, features = ["full"] }
 
 [lints]
 workspace = true

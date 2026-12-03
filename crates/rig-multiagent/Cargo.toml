@@ -11,25 +11,25 @@ keywords = ["rig", "agents", "multi-agent", "swarm", "llm"]
 categories = ["asynchronous"]
 
 [dependencies]
-futures = "0.3"
-rig-agent = { version = "0.47", default-features = false }
-rig-core = { version = "0.47", default-features = false }
-rig-memory = { version = "0.47", default-features = false }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1.54.1", features = ["macros", "sync", "time"] }
-tracing = "0.1"
+futures = { workspace = true }
+rig-agent = { workspace = true }
+rig-core = { workspace = true }
+rig-memory = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
-opentelemetry = "0.32"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
-rig-otel = { version = "0.47.0", path = "../rig-otel", default-features = false }
-tokio = { version = "1.54.1", features = ["full"] }
-rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
-rig-agent = { version = "0.47", default-features = false, features = ["test-utils"] }
-rig-memory = { version = "0.47", default-features = false, features = ["fs"] }
-tempfile = "3"
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+rig-otel = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+rig-core = { workspace = true, features = ["reqwest", "rustls", "test-utils"] }
+rig-agent = { workspace = true, features = ["test-utils"] }
+rig-memory = { workspace = true, features = ["fs"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

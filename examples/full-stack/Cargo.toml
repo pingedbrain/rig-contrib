@@ -9,20 +9,20 @@ description = "An end-to-end example: Rig agents over MCP, A2A, OpenTelemetry an
 publish = false
 
 [dependencies]
-anyhow = "1"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
-rig-a2a = { path = "../../crates/rig-a2a", features = ["otel"] }
-rig-agent = "0.47"
-rig-core = { version = "0.47", features = ["reqwest", "rustls"] }
-rig-evals = { path = "../../crates/rig-evals" }
-rig-mcp-server = { path = "../../crates/rig-mcp-server", features = ["otel"] }
-rig-otel = { path = "../../crates/rig-otel" }
-rig-rmcp = "0.47"
-rmcp = { version = "3.12", features = ["client", "transport-streamable-http-client-reqwest"] }
-schemars = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+anyhow = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+rig-a2a = { workspace = true, features = ["otel"] }
+rig-agent = { workspace = true, default-features = true }
+rig-core = { workspace = true, default-features = true, features = ["reqwest", "rustls"] }
+rig-evals = { workspace = true }
+rig-mcp-server = { workspace = true, features = ["otel"] }
+rig-otel = { workspace = true, default-features = true }
+rig-rmcp = { workspace = true }
+rmcp = { workspace = true, default-features = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 
 [lints]
 workspace = true
