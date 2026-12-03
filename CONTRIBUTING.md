@@ -90,7 +90,26 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for code conventions. The workspace Clipp
 
 ## Releases
 
-The maintainer releases by hand. A release PR (`chore: release 0.47.N`) bumps `[workspace.package] version`, bumps the `version` of the nine internal crates in `[workspace.dependencies]` to the same number (`ci/check-versions.sh` fails the `package` job when they differ), and turns each `## Unreleased` into `## 0.47.N (date)`. A crate with no changes gets "No changes; released with the other crates." After the merge, `cargo publish --workspace` publishes in dependency order, and the tag `v0.47.N` is pushed. No CI job publishes. Releases ship only when user-visible changes have merged.
+A release PR (`chore: release 0.47.N`) bumps `[workspace.package] version`, bumps the `version` of the nine internal crates in `[workspace.dependencies]` to the same number (`ci/check-versions.sh` fails the `package` job when they differ), and turns each `## Unreleased` into `## 0.47.N (date)`. A crate with no changes gets "No changes; released with the other crates." Releases ship only when user-visible changes have merged.
+
+Preparing the PR:
+
+1. On a clean tree, run `ci/release.sh 0.47.N`. It makes the version bumps and CHANGELOG stamps above, runs `cargo update -w --offline` and `ci/check-versions.sh`, and prints a summary. It refuses a dirty tree or a version that is not greater than the current one. It commits nothing.
+2. Review the diff, commit it as `chore: release 0.47.N`, and open the PR.
+
+Publishing, once the PR is merged:
+
+- Automated (after the one-time setup below): push the annotated tag `v0.47.N` on the merge commit. `.github/workflows/release.yml` checks that the tag matches the workspace version, runs `ci/check-versions.sh`, gets a crates.io token through trusted publishing, runs `cargo publish --workspace --exclude full-stack-example --exclude rig-contrib-testkit`, and creates the GitHub release. The notes are the nine CHANGELOG sections for the version, or `release-notes/v0.47.N.md` if that file exists.
+- Manual (still works, and is the only path until the setup is done): from a clean checkout of the merge commit, run the same `cargo publish --workspace ...` command with a crates.io token, then create the annotated tag `v0.47.N` and the GitHub release from the notes.
+
+The release job runs only on tag pushes, never on pull requests. It does nothing unless the repository variable `TRUSTED_PUBLISHING` is `true`.
+
+One-time setup (maintainer, in this order):
+
+1. On crates.io, open each of the nine published crates (`rig-a2a`, `rig-agentcore`, `rig-agentcore-tools`, `rig-ag-ui`, `rig-evals`, `rig-mcp-server`, `rig-multiagent`, `rig-otel`, `rig-web`) and add a trusted publisher with repository owner `pingedbrain`, repository `rig-contrib`, workflow filename `release.yml`, and no environment. If you add a GitHub environment later, set the same name on the job and on each trusted publisher.
+2. In the GitHub repository settings, under Secrets and variables, Actions, Variables, set `TRUSTED_PUBLISHING` to `true`.
+
+Set step 2 only after step 1 is done for all nine crates. A tag pushed earlier fails at the crates.io login before anything is published. Until step 2 is done, the manual flow above is the release path.
 
 ## Who decides
 
