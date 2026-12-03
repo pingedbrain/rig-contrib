@@ -2,7 +2,7 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
-## Unreleased
+## 0.47.13 (2026-12-03)
 
 - Internal: the run span continues the caller's trace through rig-otel's shared helper, and the session header name comes from rig-otel. Nothing user-visible changes.
 - Added: `AgentCoreApp::event_buffer(n)` opts a `/ws` run into a bounded event queue (`DEFAULT_EVENT_BUFFER`, 256 events). A client that reads slowly then makes the run wait, so memory stays bounded. Off by default, so 0.47.x behaves as before; the bounded queue is planned to become the default in 0.48 (#98).

@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-multiagent 0.47.x works with Rig 0.47.
 
+## 0.47.13 (2026-12-03)
+
+- No changes; released with the other crates.
+
 ## 0.47.12 (2026-12-02)
 
 - Docs: the 0.47.0 entry says a checkpoint that cannot be written fails the run. That
