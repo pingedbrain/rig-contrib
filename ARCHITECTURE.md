@@ -46,7 +46,7 @@ Keep the layers in separate modules, so a protocol change touches layer 1 and th
 ## Where things are
 
 - `Cargo.toml`: workspace version, Clippy lints. Each crate declares its own dependencies.
-- `ci/examples.sh`: runs every keyless example once, and checks a marker line from each.
+- `ci/examples.sh`: the runner. It builds the examples, then runs each `ci/examples/<crate>.sh`; `ci/lib.sh` holds the shared helpers and the environment scrubbing.
 - `crates/rig-a2a/interop/`, `crates/rig-mcp-server/interop/`, `crates/rig-ag-ui/interop/`: checks against the official SDKs.
 - `deny.toml`: advisories and licenses. The MPL-2.0 exceptions are pinned to exact versions.
 - `.github/workflows/ci.yml`: the jobs listed in CONTRIBUTING.md.

@@ -113,9 +113,9 @@ jobs:
         working-directory: crates/rig-a2a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build -p rig-a2a --examples
+      - uses: ./.github/actions/rust-interop
+        with:
+          package: rig-a2a
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       # Two environments: Strands 1.x pins a2a-sdk<0.4, the v1.0 check needs a2a-sdk 1.x.
       - run: |
@@ -137,9 +137,9 @@ jobs:
         working-directory: crates/rig-mcp-server
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build -p rig-mcp-server --examples
+      - uses: ./.github/actions/rust-interop
+        with:
+          package: rig-mcp-server
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: |
           uv venv .venv-mcp --python 3.12
@@ -157,9 +157,9 @@ jobs:
         working-directory: crates/rig-ag-ui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build -p rig-ag-ui --examples
+      - uses: ./.github/actions/rust-interop
+        with:
+          package: rig-ag-ui
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22

@@ -34,8 +34,8 @@ Defined in `.github/workflows/ci.yml`. It runs on pushes to `main`, on pull requ
 | msrv | `cargo check` on Rust 1.97.1 |
 | deny | cargo-deny, advisories and licenses (`deny.toml`) |
 | semver | cargo-semver-checks against crates.io, on pull requests |
-| interop-a2a, interop-mcp, interop-ag-ui | rig-a2a against Strands and a2a-sdk; rig-mcp-server against the MCP Python SDK; rig-ag-ui against the AG-UI TypeScript client |
-| examples | `ci/examples.sh`: every keyless example, run once, no model calls |
+| interop-a2a, interop-mcp, interop-ag-ui | rig-a2a against Strands and a2a-sdk; rig-mcp-server against the MCP Python SDK; rig-ag-ui against the AG-UI TypeScript client. Each job builds its examples with the `.github/actions/rust-interop` composite action, then runs the crate's `interop/run.sh` |
+| examples | `ci/examples.sh`: builds the examples once, then runs each `ci/examples/<crate>.sh`, no model calls |
 | package | `cargo package --no-verify` for the workspace |
 
 ## Crate checklist
@@ -49,7 +49,9 @@ Items marked **CI** are enforced by a job above. The others are review rules.
 - `CHANGELOG.md` has `## Unreleased` with "First release." under it.
 - Every public type implements `Debug`. Public error enums are `#[non_exhaustive]`, named `<Domain>Error`.
 - HTTP servers have a body limit, a run deadline and a concurrency cap, each with a `DEFAULT_*` constant.
-- Protocol crates have an interop check against the official SDK, and a keyless example listed in `ci/examples.sh`.
+- Protocol crates have an interop check against the official SDK, and a keyless example in `ci/examples/<crate>.sh`.
+- A crate with keyless examples gets one script, `ci/examples/<crate>.sh`, which the runner picks up by name. No other file lists it.
+- A protocol crate with an interop check gets its own job in `ci.yml`, named after the SDK it checks against. Its job calls `.github/actions/rust-interop` with `package: <crate>`, then sets up its runtime (uv for Python, Node for TypeScript) and runs `interop/run.sh`.
 - The crate has a label and an owner in `.github/CODEOWNERS`.
 
 ## Tests
@@ -63,7 +65,7 @@ Items marked **CI** are enforced by a job above. The others are review rules.
 
 ## Examples
 
-- A keyless example runs once in `ci/examples.sh`. Add it there and make it print a marker line; the script fails if the marker is missing. The script removes model keys and `RIG_MODEL` from the environment first.
+- A keyless example runs once from `ci/examples/<crate>.sh`. Write the script with the helpers in `ci/lib.sh` (`serve`, `wait_for`, `stop`, `expect_marker`, `stdio_check`), make the example print a marker line, and let `expect_marker` fail when the marker is missing. `ci/examples.sh` removes model keys and `RIG_MODEL` from the environment before any script runs. Run the whole set with `ci/examples.sh`, or one script with `bash ci/examples/<crate>.sh`, after building with `cargo build --workspace --examples --all-features`.
 - Live examples read keys from the environment and never print them. `RIG_MODEL=opencode-go/<model>` uses OpenCode Go with `OPENCODE_GO_API_KEY`. Any other `RIG_MODEL` uses OpenRouter with `OPENROUTER_API_KEY`. `OPENROUTER_MODEL` is read when `RIG_MODEL` is unset (see `crates/rig-agentcore/examples/serve.rs`).
 
 ## Versions and breaking changes

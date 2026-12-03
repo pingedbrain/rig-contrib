@@ -1,0 +1,14 @@
+name: Rust interop build
+description: Installs the toolchain named in rust-toolchain.toml, restores the Rust cache and builds one crate's examples for an interop job.
+inputs:
+  package:
+    description: Cargo package whose examples the interop script runs.
+    required: true
+runs:
+  using: composite
+  steps:
+    - run: rustup toolchain install
+      shell: bash
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+    - run: cargo build -p ${{ inputs.package }} --examples
+      shell: bash
