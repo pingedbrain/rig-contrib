@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-hack
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -102,7 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Compares every workspace crate with its latest version on crates.io.
-      - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
 
   interop-a2a:
     name: "rig-a2a interop (Strands 1.66 / A2A v0.3, a2a-sdk 1.x / A2A v1.0)"
@@ -116,7 +116,7 @@ jobs:
       - uses: ./.github/actions/rust-interop
         with:
           package: rig-a2a
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       # Two environments: Strands 1.x pins a2a-sdk<0.4, the v1.0 check needs a2a-sdk 1.x.
       - run: |
           uv venv .venv-strands --python 3.12
@@ -140,7 +140,7 @@ jobs:
       - uses: ./.github/actions/rust-interop
         with:
           package: rig-mcp-server
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: |
           uv venv .venv-mcp --python 3.12
           uv pip install --python .venv-mcp -r interop/requirements.txt
@@ -160,7 +160,7 @@ jobs:
       - uses: ./.github/actions/rust-interop
         with:
           package: rig-ag-ui
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
