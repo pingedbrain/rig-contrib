@@ -2,6 +2,10 @@
 
 Versions follow Rig's: rig-agentcore 0.47.x works with Rig 0.47.
 
+## Unreleased
+
+- Tests: a `/ws` run with `event_buffer` set stops at once when its client disconnects while the run waits on a full queue. No behaviour change.
+
 ## 0.47.14 (2026-12-03)
 
 - Internal: split lib.rs into modules; no API or behaviour change.
