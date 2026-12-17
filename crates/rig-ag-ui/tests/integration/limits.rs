@@ -75,11 +75,11 @@ async fn a_run_over_the_concurrency_limit_is_503_with_retry_after() -> anyhow::R
     let body = run_input("run-1", json!([{"role": "user", "content": "hi"}]));
     // The first run is sent in the background. It holds the only slot until
     // the test releases it, so the second run must find the limit reached.
+    // The response is returned to the test, not dropped in the task. Dropping
+    // it closes the connection, and the server then cancels the run before
+    // its stream is polled, so the factory never signals and the test hangs.
     let first_url = url.clone();
-    let first = tokio::spawn(async move {
-        let response = post(&first_url, &body, None).await?;
-        anyhow::Ok(response.status().as_u16())
-    });
+    let first = tokio::spawn(async move { post(&first_url, &body, None).await });
     tokio::time::timeout(Duration::from_secs(30), held.notified())
         .await
         .context("the first run never reached the factory")?;
@@ -98,10 +98,10 @@ async fn a_run_over_the_concurrency_limit_is_503_with_retry_after() -> anyhow::R
     ensure!(second.headers()["retry-after"] == "1", "Retry-After: 1");
 
     drop(release);
-    let first_status = tokio::time::timeout(RESPONSE_TIMEOUT, first)
+    let first = tokio::time::timeout(RESPONSE_TIMEOUT, first)
         .await
         .context("the first run got no response")???;
-    ensure!(first_status == 200, "the first run was served");
+    ensure!(first.status() == 200, "the first run was served");
     Ok(())
 }
 
