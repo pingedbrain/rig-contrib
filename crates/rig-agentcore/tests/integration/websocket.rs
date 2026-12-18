@@ -750,3 +750,69 @@ async fn a_stalled_reader_past_the_send_timeout_ends_its_run_and_frees_its_slot(
     .expect("the slot was freed");
     assert!(fresh.contains(r#""response":"fresh""#), "{fresh}");
 }
+
+#[tokio::test]
+async fn a_bounded_run_whose_client_disconnects_while_stalled_stops_without_the_send_timeout() {
+    let deltas: Vec<String> = (0..SLOW_DELTAS)
+        .map(|index| format!("{index:06}:{}", "x".repeat(SLOW_DELTA_BYTES)))
+        .collect();
+    let mut turn: Vec<MockStreamEvent> = deltas
+        .iter()
+        .map(|delta| MockStreamEvent::text(delta.clone()))
+        .collect();
+    turn.push(MockStreamEvent::final_response_with_default_usage());
+    let model = MockCompletionModel::from_stream_turns([
+        turn,
+        vec![
+            MockStreamEvent::text("fresh"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let count = Arc::new(AtomicUsize::new(0));
+    let agent = AgentBuilder::new(model)
+        .add_hook(Pulled {
+            count: Arc::clone(&count),
+            at: usize::MAX,
+            reached: Arc::new(Notify::new()),
+        })
+        .build();
+    // The default send timeout (60 s) is kept, so only the disconnect can stop
+    // the run within the bound below.
+    let app = AgentCoreApp::new(agent)
+        .event_buffer(DEFAULT_EVENT_BUFFER)
+        .max_concurrent_tasks(1);
+    let address = serve(app).await;
+    let mut socket = connect(address, None).await;
+    send(&mut socket, json!({"prompt": "long"}).to_string()).await;
+
+    // The client reads nothing, so the run stalls on the full queue.
+    let pulled = timeout(RUN_LIMIT, settled(&count))
+        .await
+        .expect("the run stopped pulling deltas");
+    assert!(
+        pulled < SLOW_DELTAS / 2,
+        "the run pulled {pulled} of {SLOW_DELTAS} deltas while the client was not reading"
+    );
+
+    // The client goes away. The run stops, and its slot frees, well before the
+    // send timeout would have stopped it.
+    drop(socket);
+    let fresh = timeout(Duration::from_secs(10), async {
+        loop {
+            let response = reqwest::Client::new()
+                .post(format!("http://{address}/invocations"))
+                .header("accept", "text/event-stream")
+                .json(&json!({"prompt": "next"}))
+                .send()
+                .await
+                .unwrap();
+            if response.status() == reqwest::StatusCode::OK {
+                return response.text().await.unwrap();
+            }
+            tokio::time::sleep(SETTLE).await;
+        }
+    })
+    .await
+    .expect("the disconnected run did not free its slot");
+    assert!(fresh.contains(r#""response":"fresh""#), "{fresh}");
+}
