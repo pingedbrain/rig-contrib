@@ -12,7 +12,7 @@ description = "Web fetch and search tools for Rig agents, with an SSRF guard tha
 
 [dependencies]
 dom_smoothie = "0.20"
-htmd = "0.7"
+htmd = "0.8"
 reqwest = { workspace = true, features = ["rustls", "stream", "gzip", "brotli", "deflate", "json", "query"] }
 rig-core = { workspace = true }
 schemars = { workspace = true }
